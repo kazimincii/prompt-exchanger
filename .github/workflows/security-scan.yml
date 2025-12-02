@@ -1,0 +1,289 @@
+name: Security Scan & Build
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+  schedule:
+    # Run security scan weekly on Sundays
+    - cron: '0 0 * * 0'
+
+jobs:
+  # ============================================
+  # DEPENDENCY SCANNING
+  # ============================================
+  dependency-scan:
+    name: Dependency Vulnerability Scan
+    runs-on: ubuntu-latest
+    
+    strategy:
+      matrix:
+        workspace: [backend, frontend, prompt-builder]
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: ${{ matrix.workspace }}/package-lock.json
+
+      - name: Install dependencies
+        working-directory: ${{ matrix.workspace }}
+        run: npm ci
+
+      - name: Run npm audit
+        working-directory: ${{ matrix.workspace }}
+        run: |
+          echo "🔍 Running npm audit for ${{ matrix.workspace }}..."
+          npm audit --audit-level=moderate || {
+            echo "❌ Critical or high vulnerabilities found in ${{ matrix.workspace }}"
+            echo "::error::Security vulnerabilities detected. Run 'npm audit fix' locally."
+            exit 1
+          }
+          echo "✅ No critical vulnerabilities found"
+
+      - name: Check for outdated packages
+        working-directory: ${{ matrix.workspace }}
+        continue-on-error: true
+        run: |
+          echo "📦 Checking for outdated packages..."
+          npm outdated || true
+
+  # ============================================
+  # SECRET SCANNING
+  # ============================================
+  secret-scan:
+    name: Secret Leak Detection
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run Gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Custom secret patterns check
+        run: |
+          echo "🔐 Checking for common secret patterns..."
+          
+          # Check for hardcoded secrets in code
+          PATTERNS=(
+            "OPENAI_API_KEY\s*=\s*['\"]sk-"
+            "AWS_SECRET_ACCESS_KEY\s*=\s*['\"]"
+            "DATABASE_URL\s*=\s*['\"]postgres://"
+            "JWT_SECRET\s*=\s*['\"][a-zA-Z0-9]"
+            "password\s*[:=]\s*['\"][^${\}]"
+            "api[_-]?key\s*[:=]\s*['\"][a-zA-Z0-9]"
+          )
+          
+          FOUND=0
+          for pattern in "${PATTERNS[@]}"; do
+            if grep -rE "$pattern" --include="*.ts" --include="*.tsx" --include="*.js" --include="*.jsx" --exclude-dir=node_modules --exclude-dir=.git . 2>/dev/null; then
+              echo "::warning::Potential secret found matching pattern: $pattern"
+              FOUND=1
+            fi
+          done
+          
+          if [ $FOUND -eq 1 ]; then
+            echo "::error::Potential secrets detected in codebase. Please review and remove."
+            exit 1
+          fi
+          
+          echo "✅ No hardcoded secrets detected"
+
+  # ============================================
+  # BUILD VERIFICATION
+  # ============================================
+  build:
+    name: Build & Test
+    runs-on: ubuntu-latest
+    needs: [dependency-scan, secret-scan]
+    
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_USER: test
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      # Backend build
+      - name: Install backend dependencies
+        working-directory: backend
+        run: npm ci
+
+      - name: Build backend
+        working-directory: backend
+        env:
+          DATABASE_URL: postgresql://test:test@localhost:5432/test
+          REDIS_URL: redis://localhost:6379
+          JWT_SECRET: test-secret-for-ci
+          NODE_ENV: test
+        run: npm run build
+
+      - name: Check for secrets in build output
+        working-directory: backend
+        run: |
+          echo "🔍 Checking build output for leaked secrets..."
+          if grep -rE "(sk-[a-zA-Z0-9]{20,}|AKIA[A-Z0-9]{16})" dist/ 2>/dev/null; then
+            echo "::error::Secrets found in build output!"
+            exit 1
+          fi
+          echo "✅ Build output is clean"
+
+      # Frontend build
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Build frontend
+        working-directory: frontend
+        env:
+          NEXT_PUBLIC_API_URL: http://localhost:3001
+        run: npm run build
+
+      # Prompt Builder build
+      - name: Install prompt-builder dependencies
+        working-directory: prompt-builder
+        run: npm ci
+
+      - name: Build prompt-builder
+        working-directory: prompt-builder
+        run: npm run build
+
+  # ============================================
+  # CODE QUALITY
+  # ============================================
+  lint:
+    name: Code Quality
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: npm ci
+
+      - name: Lint backend
+        working-directory: backend
+        run: npm run lint || true
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Lint frontend
+        working-directory: frontend
+        run: npm run lint || true
+
+      - name: Install prompt-builder dependencies
+        working-directory: prompt-builder
+        run: npm ci
+
+      - name: Lint prompt-builder
+        working-directory: prompt-builder
+        run: npm run lint || true
+
+  # ============================================
+  # DOCKER BUILD
+  # ============================================
+  docker:
+    name: Docker Build Test
+    runs-on: ubuntu-latest
+    needs: [build]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build backend Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./backend
+          push: false
+          tags: prompt-exchanger-backend:test
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build frontend Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./frontend
+          push: false
+          tags: prompt-exchanger-frontend:test
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # ============================================
+  # SECURITY REPORT
+  # ============================================
+  security-report:
+    name: Generate Security Report
+    runs-on: ubuntu-latest
+    needs: [dependency-scan, secret-scan, build]
+    if: always()
+    
+    steps:
+      - name: Generate report
+        run: |
+          echo "# Security Scan Report" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Date:** $(date -u)" >> $GITHUB_STEP_SUMMARY
+          echo "**Branch:** ${{ github.ref_name }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Commit:** ${{ github.sha }}" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "## Results" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Check | Status |" >> $GITHUB_STEP_SUMMARY
+          echo "|-------|--------|" >> $GITHUB_STEP_SUMMARY
+          echo "| Dependency Scan | ${{ needs.dependency-scan.result == 'success' && '✅ Passed' || '❌ Failed' }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Secret Scan | ${{ needs.secret-scan.result == 'success' && '✅ Passed' || '❌ Failed' }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Build | ${{ needs.build.result == 'success' && '✅ Passed' || '❌ Failed' }} |" >> $GITHUB_STEP_SUMMARY

@@ -1,0 +1,267 @@
+/**
+ * ===================================
+ * THEME UTILITIES
+ * ===================================
+ * CSS utility classes using theme variables
+ */
+
+/* Background utilities */
+.bg-primary {
+  background-color: var(--color-bg-primary);
+}
+
+.bg-secondary {
+  background-color: var(--color-bg-secondary);
+}
+
+.bg-tertiary {
+  background-color: var(--color-bg-tertiary);
+}
+
+.bg-hover {
+  background-color: var(--color-bg-hover);
+}
+
+.bg-active {
+  background-color: var(--color-bg-active);
+}
+
+
+/* Text utilities - Ters renkler */
+.text-primary {
+  color: var(--color-text-primary);
+}
+.text-secondary {
+  color: var(--color-text-secondary);
+}
+.text-tertiary {
+  color: var(--color-text-tertiary);
+}
+.text-inverse {
+  color: var(--color-text-inverse);
+}
+
+/* Arka planın tam tersi font rengi */
+body {
+  /* Koyu arka plan ise fontlar beyaz, açık arka plan ise siyah */
+  color: var(--auto-font-color, #fff);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --auto-font-color: #fff;
+  }
+}
+@media (prefers-color-scheme: light) {
+  :root {
+    --auto-font-color: #111;
+  }
+}
+
+/* Border utilities */
+.border-primary {
+  border-color: var(--color-border-primary);
+}
+
+.border-secondary {
+  border-color: var(--color-border-secondary);
+}
+
+.border-focus {
+  border-color: var(--color-border-focus);
+}
+
+/* Brand utilities */
+.bg-brand {
+  background-color: var(--color-brand-primary);
+}
+
+.text-brand {
+  color: var(--color-brand-primary);
+}
+
+.border-brand {
+  border-color: var(--color-brand-primary);
+}
+
+/* Semantic utilities */
+.text-success {
+  color: var(--color-success);
+}
+
+.text-warning {
+  color: var(--color-warning);
+}
+
+.text-error {
+  color: var(--color-error);
+}
+
+.text-info {
+  color: var(--color-info);
+}
+
+.bg-success {
+  background-color: var(--color-success);
+}
+
+.bg-warning {
+  background-color: var(--color-warning);
+}
+
+.bg-error {
+  background-color: var(--color-error);
+}
+
+.bg-info {
+  background-color: var(--color-info);
+}
+
+/* Accent utilities */
+.text-accent-1 {
+  color: var(--color-accent-1);
+}
+
+.text-accent-2 {
+  color: var(--color-accent-2);
+}
+
+.text-accent-3 {
+  color: var(--color-accent-3);
+}
+
+.bg-accent-1 {
+  background-color: var(--color-accent-1);
+}
+
+.bg-accent-2 {
+  background-color: var(--color-accent-2);
+}
+
+.bg-accent-3 {
+  background-color: var(--color-accent-3);
+}
+
+/* Shadow utilities */
+.shadow-theme-sm {
+  box-shadow: var(--shadow-sm);
+}
+
+.shadow-theme-md {
+  box-shadow: var(--shadow-md);
+}
+
+.shadow-theme-lg {
+  box-shadow: var(--shadow-lg);
+}
+
+/* Neon glow effects (for neon theme) */
+[data-theme='neon'] .neon-glow {
+  text-shadow: 0 0 10px currentColor, 0 0 20px currentColor, 0 0 30px currentColor;
+}
+
+[data-theme='neon'] .neon-border {
+  border-color: var(--color-brand-primary);
+  box-shadow: 0 0 10px var(--color-brand-primary), inset 0 0 10px var(--color-brand-primary);
+}
+
+[data-theme='neon'] .neon-bg {
+  background: linear-gradient(
+    135deg,
+    rgba(0, 255, 255, 0.1) 0%,
+    rgba(255, 0, 255, 0.1) 100%
+  );
+}
+
+[data-theme='neon'] .neon-text {
+  color: var(--color-brand-primary);
+  text-shadow: 0 0 5px var(--color-brand-primary);
+}
+
+/* Button variants */
+.btn-primary {
+  background-color: var(--color-brand-primary);
+  color: var(--color-text-inverse);
+  border: 1px solid var(--color-brand-primary);
+  padding: 0.5rem 1rem;
+  border-radius: 0.5rem;
+  font-weight: 500;
+  transition: all 0.2s;
+}
+
+.btn-primary:hover {
+  background-color: var(--color-brand-hover);
+  border-color: var(--color-brand-hover);
+}
+
+.btn-primary:active {
+  background-color: var(--color-brand-active);
+  border-color: var(--color-brand-active);
+}
+
+.btn-secondary {
+  background-color: transparent;
+  color: var(--color-text-primary);
+  border: 1px solid var(--color-border-primary);
+  padding: 0.5rem 1rem;
+  border-radius: 0.5rem;
+  font-weight: 500;
+  transition: all 0.2s;
+}
+
+.btn-secondary:hover {
+  background-color: var(--color-bg-hover);
+  border-color: var(--color-border-secondary);
+}
+
+.btn-secondary:active {
+  background-color: var(--color-bg-active);
+}
+
+/* Card styles */
+.card {
+  background-color: var(--color-bg-primary);
+  border: 1px solid var(--color-border-primary);
+  border-radius: 0.75rem;
+  padding: 1.5rem;
+  box-shadow: var(--shadow-md);
+  transition: all 0.2s;
+}
+
+.card:hover {
+  box-shadow: var(--shadow-lg);
+  border-color: var(--color-border-secondary);
+}
+
+/* Input styles */
+.input {
+  background-color: var(--color-bg-secondary);
+  color: var(--color-text-primary);
+  border: 1px solid var(--color-border-primary);
+  padding: 0.5rem 0.75rem;
+  border-radius: 0.5rem;
+  width: 100%;
+  transition: all 0.2s;
+}
+
+.input:focus {
+  outline: none;
+  border-color: var(--color-border-focus);
+  box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.1);
+}
+
+.input::placeholder {
+  color: var(--color-text-tertiary);
+}
+
+/* Smooth theme transitions */
+* {
+  transition-property: background-color, border-color, color, fill, stroke;
+  transition-timing-function: cubic-bezier(0.4, 0, 0.2, 1);
+  transition-duration: 150ms;
+}
+
+/* Disable transitions for theme-changing elements */
+html.theme-transitioning * {
+  transition: none !important;
+}

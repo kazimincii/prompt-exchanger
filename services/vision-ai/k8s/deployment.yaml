@@ -1,0 +1,271 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: vision-ai
+
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: vision-ai-config
+  namespace: vision-ai
+data:
+  REDIS_HOST: "vision-redis"
+  REDIS_PORT: "6379"
+  REDIS_DB: "0"
+  MODEL_CACHE_DIR: "/app/models/cache"
+  LOG_LEVEL: "INFO"
+  MAX_BATCH_SIZE: "4"
+  CACHE_TTL: "86400"
+  CORS_ORIGINS: "http://localhost:3000,http://localhost:3001"
+
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: vision-ai-secrets
+  namespace: vision-ai
+type: Opaque
+stringData:
+  # Add sensitive data here if needed
+  API_KEY: "your-secret-key"
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vision-ai
+  namespace: vision-ai
+  labels:
+    app: vision-ai
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: vision-ai
+  template:
+    metadata:
+      labels:
+        app: vision-ai
+    spec:
+      containers:
+      - name: vision-ai
+        image: your-registry/vision-ai:latest
+        imagePullPolicy: Always
+
+        ports:
+        - containerPort: 8000
+          name: http
+          protocol: TCP
+
+        envFrom:
+        - configMapRef:
+            name: vision-ai-config
+        - secretRef:
+            name: vision-ai-secrets
+
+        env:
+        - name: DEVICE
+          value: "cuda"
+
+        resources:
+          requests:
+            memory: "8Gi"
+            cpu: "2000m"
+            nvidia.com/gpu: "1"
+          limits:
+            memory: "16Gi"
+            cpu: "4000m"
+            nvidia.com/gpu: "1"
+
+        volumeMounts:
+        - name: model-cache
+          mountPath: /app/models/cache
+        - name: app-logs
+          mountPath: /app/logs
+
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 60
+          periodSeconds: 30
+          timeoutSeconds: 10
+          failureThreshold: 3
+
+        readinessProbe:
+          httpGet:
+            path: /ready
+            port: 8000
+          initialDelaySeconds: 30
+          periodSeconds: 10
+          timeoutSeconds: 5
+          failureThreshold: 3
+
+      volumes:
+      - name: model-cache
+        persistentVolumeClaim:
+          claimName: vision-ai-model-cache
+      - name: app-logs
+        emptyDir: {}
+
+      # GPU node selector
+      nodeSelector:
+        accelerator: nvidia-gpu
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vision-ai-service
+  namespace: vision-ai
+spec:
+  selector:
+    app: vision-ai
+  type: ClusterIP
+  ports:
+  - name: http
+    port: 80
+    targetPort: 8000
+    protocol: TCP
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vision-redis
+  namespace: vision-ai
+spec:
+  selector:
+    app: redis
+  type: ClusterIP
+  ports:
+  - name: redis
+    port: 6379
+    targetPort: 6379
+    protocol: TCP
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis
+  namespace: vision-ai
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: redis
+  template:
+    metadata:
+      labels:
+        app: redis
+    spec:
+      containers:
+      - name: redis
+        image: redis:7-alpine
+        args:
+          - redis-server
+          - --maxmemory
+          - 2gb
+          - --maxmemory-policy
+          - allkeys-lru
+        ports:
+        - containerPort: 6379
+        resources:
+          requests:
+            memory: "2Gi"
+            cpu: "500m"
+          limits:
+            memory: "4Gi"
+            cpu: "1000m"
+        volumeMounts:
+        - name: redis-data
+          mountPath: /data
+      volumes:
+      - name: redis-data
+        persistentVolumeClaim:
+          claimName: redis-data
+
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: vision-ai-model-cache
+  namespace: vision-ai
+spec:
+  accessModes:
+    - ReadWriteMany
+  resources:
+    requests:
+      storage: 10Gi
+  storageClassName: fast-ssd
+
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: redis-data
+  namespace: vision-ai
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 5Gi
+  storageClassName: standard
+
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: vision-ai-hpa
+  namespace: vision-ai
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: vision-ai
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+  - type: Resource
+    resource:
+      name: cpu
+      target:
+        type: Utilization
+        averageUtilization: 70
+  - type: Resource
+    resource:
+      name: memory
+      target:
+        type: Utilization
+        averageUtilization: 80
+
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: vision-ai-ingress
+  namespace: vision-ai
+  annotations:
+    nginx.ingress.kubernetes.io/rewrite-target: /
+    nginx.ingress.kubernetes.io/proxy-body-size: "50m"
+    cert-manager.io/cluster-issuer: "letsencrypt-prod"
+spec:
+  ingressClassName: nginx
+  tls:
+  - hosts:
+    - vision-api.yourdomain.com
+    secretName: vision-ai-tls
+  rules:
+  - host: vision-api.yourdomain.com
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: vision-ai-service
+            port:
+              number: 80

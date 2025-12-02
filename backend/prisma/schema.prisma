@@ -1,0 +1,919 @@
+// FLUX AI PRO - Unified Database Schema
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================
+// USER & AUTHENTICATION
+// ============================================
+
+enum Role {
+  USER
+  PREMIUM
+  ADMIN
+}
+
+model User {
+  id                  String    @id @default(uuid())
+  email               String    @unique
+  username            String?   @unique
+  passwordHash        String
+  firstName           String?
+  lastName            String?
+  avatar              String?
+  credits             Int       @default(100)
+  role                Role      @default(USER)
+  isEmailVerified     Boolean   @default(false)
+  emailVerifyToken    String?
+  resetPasswordToken  String?
+  resetPasswordExpiry DateTime?
+  language            String    @default("en")
+
+  // OAuth & 2FA
+  provider         String? // 'local', 'google', 'github'
+  twoFactorSecret  String?
+  twoFactorEnabled Boolean @default(false)
+
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+  lastLoginAt DateTime?
+
+  // Relations
+  images          Image[]
+  videos          Video[]
+  transactions    Transaction[]
+  jobs            Job[]
+  refreshTokens   RefreshToken[]
+  templates       Template[]
+  promptHistory   PromptHistory[]
+  templateLikes   TemplateLike[]
+  auditLogs       AuditLog[]
+  imageAnalyses   ImageAnalysis[]
+  sharedPrompts   SharedPrompt[]
+  promptVotes     PromptVote[]
+  promptComments  PromptComment[]
+  notifications   Notification[]
+  apiKeys         ApiKey[]
+  webhooks        Webhook[]
+  collections     Collection[]
+  collectionItems CollectionItem[]
+  following       Follow[]         @relation("Follower")
+  followers       Follow[]         @relation("Following")
+  imageLikes      ImageLike[]
+  imageComments   ImageComment[]
+  oauthProviders  OAuthProvider[]
+  twoFactorAuth   TwoFactorAuth?
+  
+  // Payment & Subscription relations
+  subscriptions      Subscription[]
+  creditTransactions CreditTransaction[]
+  payments           Payment[]
+  supportTickets     SupportTicket[] @relation("UserTickets")
+  assignedTickets    SupportTicket[] @relation("AssignedTickets")
+  ticketMessages     TicketMessage[]
+
+  // Preferences & settings
+  preferences        Json?
+  emailNotifications Boolean @default(true)
+  pushNotifications  Boolean @default(true)
+
+  // Batch & Workflows
+  batches   Batch[]
+  workflows Workflow[]
+
+  @@index([email])
+  @@index([username])
+}
+
+model RefreshToken {
+  id        String   @id @default(uuid())
+  userId    String
+  token     String   @unique
+  expiresAt DateTime
+
+  // Device tracking for security
+  ipAddress  String?
+  userAgent  String?  @db.Text
+  deviceName String? // e.g., "Chrome on Windows", "Mobile Safari"
+  lastUsedAt DateTime @default(now())
+
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([token])
+  @@index([userId, lastUsedAt])
+}
+
+// ============================================
+// TEMPLATES & PROMPT HISTORY
+// ============================================
+
+model Template {
+  id          String  @id @default(uuid())
+  userId      String? // null = public/default preset
+  name        String
+  description String? @db.Text
+  category    String // e.g., "desert", "urban", "scifi"
+  isPublic    Boolean @default(false)
+  isPreset    Boolean @default(false) // System preset vs user template
+
+  // Scene configuration (JSON)
+  config Json // PromptConfig as JSON
+
+  // Metadata
+  provider  String // "flux", "midjourney", "gemini", etc.
+  tags      String[] // searchable tags
+  thumbnail String? // preview image URL
+
+  // Stats
+  usageCount Int @default(0)
+  likes      Int @default(0)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user          User?          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  templateLikes TemplateLike[]
+
+  @@index([userId])
+  @@index([isPublic, isPreset])
+  @@index([category])
+  @@index([tags])
+}
+
+model TemplateLike {
+  id         String   @id @default(uuid())
+  userId     String
+  templateId String
+  createdAt  DateTime @default(now())
+
+  user     User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  template Template @relation(fields: [templateId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, templateId])
+  @@index([templateId])
+}
+
+model PromptHistory {
+  id     String @id @default(uuid())
+  userId String
+
+  // Versioning
+  promptGroupId String  @default(uuid()) // Groups all versions of a single prompt
+  version       Int     @default(1)
+  name          String? // User-given name for this version, e.g., "Initial draft", "More dramatic"
+  isMajor       Boolean @default(false) // Was this a significant change?
+
+  // Configuration
+  config          Json // PromptConfig
+  provider        String
+  generatedPrompt String @db.Text
+
+  // Metadata for search/filtering
+  metadata Json? // Extracted metadata (category, style, etc.)
+
+  // Result (if generated)
+  imageId String?
+  videoId String?
+
+  createdAt DateTime @default(now())
+
+  user  User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  image Image? @relation(fields: [imageId], references: [id])
+  video Video? @relation(fields: [videoId], references: [id])
+
+  @@unique([promptGroupId, version])
+  @@index([userId, promptGroupId, createdAt])
+  @@index([provider])
+}
+
+// ============================================
+// IMAGES & VIDEOS
+// ============================================
+
+model Image {
+  id              String  @id @default(uuid())
+  userId          String
+  jobId           String? @unique
+  url             String
+  thumbnailUrl    String?
+  prompt          String  @db.Text
+  negativePrompt  String? @db.Text
+  model           String
+  aspectRatio     String
+  width           Int?
+  height          Int?
+  seed            Int?
+  safetyTolerance Int?
+  isPublic        Boolean @default(false)
+  isFavorite      Boolean @default(false)
+  isNSFW          Boolean @default(false)
+  views           Int     @default(0)
+  likes           Int     @default(0)
+  likeCount       Int     @default(0)
+  downloads       Int     @default(0)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user            User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  job             Job?             @relation(fields: [jobId], references: [id])
+  promptHistory   PromptHistory[]
+  imageLikes      ImageLike[]
+  imageComments   ImageComment[]
+  collectionItems CollectionItem[]
+
+  @@index([userId])
+  @@index([createdAt])
+  @@index([isPublic, createdAt])
+}
+
+enum VideoType {
+  TEXT_TO_VIDEO
+  IMAGE_TO_VIDEO
+}
+
+model Video {
+  id             String    @id @default(uuid())
+  userId         String
+  jobId          String?   @unique
+  url            String
+  thumbnailUrl   String?
+  prompt         String?   @db.Text
+  sourceImageUrl String?
+  type           VideoType
+  duration       Int? // in seconds
+  width          Int?
+  height         Int?
+  isPublic       Boolean   @default(false)
+  isFavorite     Boolean   @default(false)
+  views          Int       @default(0)
+  likes          Int       @default(0)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user          User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  job           Job?            @relation(fields: [jobId], references: [id])
+  promptHistory PromptHistory[]
+
+  @@index([userId])
+  @@index([createdAt])
+}
+
+// ============================================
+// JOB QUEUE & PROCESSING
+// ============================================
+
+enum JobType {
+  IMAGE_GENERATION
+  VIDEO_GENERATION
+  IMAGE_UPSCALE
+  BACKGROUND_REMOVAL
+  IMAGE_TO_PROMPT
+}
+
+enum JobStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  FAILED
+}
+
+model Job {
+  id       String    @id @default(uuid())
+  userId   String
+  type     JobType
+  status   JobStatus @default(PENDING)
+  progress Int       @default(0)
+
+  // Input parameters
+  prompt      String? @db.Text
+  model       String?
+  aspectRatio String?
+  seed        Int?
+  inputData   Json? // Additional input data
+  metadata    Json? // Job metadata (e.g., credit cost, operation details)
+
+  // Output
+  imageId    String?
+  videoId    String?
+  imageUrl   String?
+  videoUrl   String?
+  resultData Json? // Additional result data
+
+  error String? @db.Text
+
+  startedAt   DateTime?
+  completedAt DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  user  User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  image Image?
+  video Video?
+
+  @@index([userId, status])
+  @@index([status, createdAt])
+}
+
+// ============================================
+// CREDITS & TRANSACTIONS
+// ============================================
+
+enum TransactionType {
+  CREDIT // Adding credits
+  DEBIT // Using credits
+}
+
+model Transaction {
+  id           String          @id @default(uuid())
+  userId       String
+  type         TransactionType
+  amount       Int
+  reason       String
+  balanceAfter Int
+
+  // Payment related (for purchases)
+  paymentId     String?
+  paymentMethod String?
+  currency      String?
+
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+}
+
+// ============================================
+// ASSET CACHE
+// ============================================
+
+model AssetCache {
+  id        String @id @default(uuid())
+  source    String // 'poly_haven', 'ambientcg', 'prompthero'
+  assetType String // 'hdri', 'material', 'prompt'
+  assetId   String // External asset ID
+
+  data Json // Cached asset data
+
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([source, assetType, assetId])
+  @@index([expiresAt])
+}
+
+// ============================================
+// TEMP UPLOADS
+// ============================================
+
+model TempUpload {
+  id        String   @id @default(uuid())
+  userId    String?
+  url       String
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+
+  @@index([expiresAt])
+}
+
+// ============================================
+// COMMUNITY & SHARING
+// ============================================
+
+model SharedPrompt {
+  id          String   @id @default(uuid())
+  userId      String
+  title       String
+  description String?  @db.Text
+  config      Json // The full PromptConfig
+  prompt      String   @db.Text
+  provider    String
+  tags        String[]
+  thumbnail   String?
+
+  // Stats
+  views    Int @default(0)
+  votes    Int @default(0) // Sum of up/down votes
+  comments Int @default(0)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user           User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  promptVotes    PromptVote[]
+  promptComments PromptComment[]
+
+  @@index([userId])
+  @@index([tags])
+  @@index([createdAt])
+}
+
+model PromptVote {
+  id             String   @id @default(uuid())
+  userId         String
+  sharedPromptId String
+  value          Int // 1 for upvote, -1 for downvote
+  createdAt      DateTime @default(now())
+
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  sharedPrompt SharedPrompt @relation(fields: [sharedPromptId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, sharedPromptId])
+  @@index([sharedPromptId])
+}
+
+model PromptComment {
+  id             String  @id @default(uuid())
+  userId         String
+  sharedPromptId String
+  content        String  @db.Text
+  parentId       String? // For threaded comments
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user         User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  sharedPrompt SharedPrompt    @relation(fields: [sharedPromptId], references: [id], onDelete: Cascade)
+  parent       PromptComment?  @relation("Replies", fields: [parentId], references: [id], onDelete: Cascade)
+  replies      PromptComment[] @relation("Replies")
+
+  @@index([sharedPromptId, createdAt])
+}
+
+// ============================================
+// AUDIT LOG
+// ============================================
+
+model ImageAnalysis {
+  id              String   @id @default(uuid())
+  userId          String
+  originalUrl     String
+  generatedPrompt String   @db.Text
+  tags            String[]
+  colors          Json?
+  objects         Json?
+  metadata        Json?
+  createdAt       DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+enum AuditAction {
+  LOGIN_SUCCESS
+  LOGIN_FAILED
+  LOGOUT
+  REGISTER
+  PASSWORD_CHANGE
+  PASSWORD_RESET
+  IMAGE_GENERATE
+  IMAGE_DELETE
+  TEMPLATE_CREATE
+  TEMPLATE_UPDATE
+  TEMPLATE_DELETE
+  CREDIT_PURCHASE
+  CREDIT_DEDUCT
+  CREDIT_REFUND
+  API_KEY_ACCESS
+  OAUTH_LOGIN
+}
+
+model AuditLog {
+  id     String      @id @default(uuid())
+  userId String?
+  action AuditAction
+
+  // Request metadata
+  ipAddress String?
+  userAgent String?
+  method    String? // HTTP method
+  path      String? // Request path
+
+  // Action details
+  details      Json? // Additional context (email, resource ID, etc.)
+  success      Boolean @default(true)
+  errorMessage String? @db.Text
+
+  // Metadata
+  createdAt DateTime @default(now())
+
+  user User? @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([userId, createdAt])
+  @@index([action, createdAt])
+  @@index([ipAddress, createdAt])
+  @@index([success, createdAt])
+}
+
+// ============================================
+// NOTIFICATIONS
+// ============================================
+
+enum NotificationType {
+  JOB_COMPLETED
+  JOB_FAILED
+  CREDIT_ADDED
+  LOW_CREDITS
+  NEW_FOLLOWER
+  NEW_COMMENT
+  NEW_LIKE
+  FOLLOW
+  ANNOUNCEMENT
+  SYSTEM
+}
+
+model Notification {
+  id        String           @id @default(uuid())
+  userId    String
+  type      NotificationType
+  title     String
+  message   String           @db.Text
+  actionUrl String?
+  metadata  Json?
+  read      Boolean          @default(false)
+  createdAt DateTime         @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, read])
+  @@index([userId, createdAt])
+}
+
+// ============================================
+// API KEYS
+// ============================================
+
+model ApiKey {
+  id          String    @id @default(uuid())
+  userId      String
+  name        String
+  key         String    @unique
+  secret      String // hashed
+  scopes      String[] // read:images, write:images, etc.
+  permissions String[]  @default([])
+  lastUsedAt  DateTime?
+  expiresAt   DateTime?
+  isActive    Boolean   @default(true)
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([key])
+}
+
+// ============================================
+// WEBHOOKS
+// ============================================
+
+model Webhook {
+  id              String    @id @default(uuid())
+  userId          String
+  url             String
+  events          String[] // job.completed, job.failed, etc.
+  secret          String // for HMAC signing
+  isActive        Boolean   @default(true)
+  lastTriggeredAt DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+// ============================================
+// COLLECTIONS
+// ============================================
+
+model Collection {
+  id          String  @id @default(uuid())
+  userId      String
+  name        String
+  description String? @db.Text
+  isPublic    Boolean @default(false)
+  thumbnail   String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user  User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  items CollectionItem[]
+
+  @@index([userId])
+  @@index([isPublic])
+}
+
+model CollectionItem {
+  id           String   @id @default(uuid())
+  collectionId String
+  imageId      String
+  order        Int      @default(0)
+  createdAt    DateTime @default(now())
+
+  collection Collection @relation(fields: [collectionId], references: [id], onDelete: Cascade)
+  image      Image      @relation(fields: [imageId], references: [id], onDelete: Cascade)
+  User       User?      @relation(fields: [userId], references: [id])
+  userId     String?
+
+  @@unique([collectionId, imageId])
+  @@index([collectionId, order])
+}
+
+// ============================================
+// SOCIAL FEATURES
+// ============================================
+
+model Follow {
+  id          String   @id @default(uuid())
+  followerId  String
+  followingId String
+  createdAt   DateTime @default(now())
+
+  follower  User @relation("Follower", fields: [followerId], references: [id], onDelete: Cascade)
+  following User @relation("Following", fields: [followingId], references: [id], onDelete: Cascade)
+
+  @@unique([followerId, followingId])
+  @@index([followerId])
+  @@index([followingId])
+}
+
+model ImageLike {
+  id        String   @id @default(uuid())
+  userId    String
+  imageId   String
+  createdAt DateTime @default(now())
+
+  user  User  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  image Image @relation(fields: [imageId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, imageId])
+  @@index([imageId])
+}
+
+model ImageComment {
+  id        String   @id @default(uuid())
+  userId    String
+  imageId   String
+  content   String   @db.Text
+  parentId  String? // For threaded comments
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user    User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  image   Image          @relation(fields: [imageId], references: [id], onDelete: Cascade)
+  parent  ImageComment?  @relation("Replies", fields: [parentId], references: [id], onDelete: Cascade)
+  replies ImageComment[] @relation("Replies")
+
+  @@index([imageId, createdAt])
+  @@index([userId])
+}
+
+// ============================================
+// OAUTH & SECURITY
+// ============================================
+
+enum OAuthProviderType {
+  GOOGLE
+  GITHUB
+  DISCORD
+  APPLE
+}
+
+model OAuthProvider {
+  id           String            @id @default(uuid())
+  userId       String
+  provider     OAuthProviderType
+  providerId   String // ID from OAuth provider
+  email        String?
+  avatar       String?
+  accessToken  String?           @db.Text
+  refreshToken String?           @db.Text
+  expiresAt    DateTime?
+  createdAt    DateTime          @default(now())
+  updatedAt    DateTime          @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerId])
+  @@index([userId])
+}
+
+model TwoFactorAuth {
+  id          String   @id @default(uuid())
+  userId      String   @unique
+  secret      String // TOTP secret
+  backupCodes String[] // Encrypted backup codes
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+// ============================================
+// PAYMENTS & SUBSCRIPTIONS
+// ============================================
+
+enum SubscriptionStatus {
+  active
+  canceled
+  past_due
+  trialing
+  incomplete
+  incomplete_expired
+  paused
+  unpaid
+}
+
+model Subscription {
+  id                   String             @id @default(uuid())
+  userId               String
+  stripeSubscriptionId String             @unique
+  stripeCustomerId     String
+  planId               String
+  status               SubscriptionStatus
+  currentPeriodEnd     DateTime
+  canceledAt           DateTime?
+  createdAt            DateTime           @default(now())
+  updatedAt            DateTime           @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([stripeCustomerId])
+}
+
+enum CreditTransactionType {
+  purchase
+  refund
+  usage
+  bonus
+  subscription_renewal
+}
+
+enum CreditTransactionStatus {
+  pending
+  completed
+  failed
+  refunded
+}
+
+model CreditTransaction {
+  id                    String                  @id @default(uuid())
+  userId                String
+  amount                Int
+  type                  CreditTransactionType
+  status                CreditTransactionStatus
+  stripePaymentIntentId String?
+  metadata              Json?
+  createdAt             DateTime                @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@index([stripePaymentIntentId])
+}
+
+enum PaymentStatus {
+  pending
+  succeeded
+  failed
+  refunded
+}
+
+model Payment {
+  id              String        @id @default(uuid())
+  userId          String?
+  stripeInvoiceId String?       @unique
+  amount          Float
+  currency        String        @default("usd")
+  status          PaymentStatus
+  createdAt       DateTime      @default(now())
+
+  user User? @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([userId])
+}
+
+// ============================================
+// SUPPORT TICKETS
+// ============================================
+
+enum TicketStatus {
+  OPEN
+  IN_PROGRESS
+  WAITING_CUSTOMER
+  RESOLVED
+  CLOSED
+}
+
+enum TicketPriority {
+  LOW
+  MEDIUM
+  HIGH
+  URGENT
+}
+
+model SupportTicket {
+  id          String         @id @default(uuid())
+  userId      String
+  subject     String
+  description String         @db.Text
+  status      TicketStatus   @default(OPEN)
+  priority    TicketPriority @default(MEDIUM)
+  assignedTo  String?
+  resolvedAt  DateTime?
+  createdAt   DateTime       @default(now())
+  updatedAt   DateTime       @updatedAt
+
+  user     User            @relation("UserTickets", fields: [userId], references: [id], onDelete: Cascade)
+  assignee User?           @relation("AssignedTickets", fields: [assignedTo], references: [id], onDelete: SetNull)
+  messages TicketMessage[]
+
+  @@index([userId, status])
+  @@index([assignedTo, status])
+  @@index([priority, status])
+}
+
+model TicketMessage {
+  id        String   @id @default(uuid())
+  ticketId  String
+  userId    String
+  content   String   @db.Text
+  isStaff   Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  ticket SupportTicket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  user   User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([ticketId, createdAt])
+}
+
+// ============================================
+// BATCH GENERATION
+// ============================================
+
+enum BatchStatus {
+  QUEUED
+  PROCESSING
+  COMPLETED
+  FAILED
+}
+
+model Batch {
+  id             String      @id @default(uuid())
+  userId         String
+  prompt         String      @db.Text
+  negativePrompt String?     @db.Text
+  totalJobs      Int
+  completedJobs  Int         @default(0)
+  failedJobs     Int         @default(0)
+  totalCost      Float       @default(0)
+  totalTime      Int         @default(0) // in seconds
+  status         BatchStatus @default(QUEUED)
+  results        Json? // Array of job results
+  createdAt      DateTime    @default(now())
+  updatedAt      DateTime    @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, status])
+  @@index([createdAt])
+}
+
+// ============================================
+// WORKFLOWS
+// ============================================
+
+model Workflow {
+  id          String   @id @default(uuid())
+  userId      String
+  name        String
+  description String?  @db.Text
+  steps       Json // Array of workflow steps
+  isPublic    Boolean  @default(false)
+  shareToken  String?  @unique
+  tags        String[]
+  views       Int      @default(0)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([isPublic, createdAt])
+  @@index([shareToken])
+}

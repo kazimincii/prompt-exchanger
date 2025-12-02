@@ -1,0 +1,1294 @@
+# Sahne A??klamas? ?eviri + Prompt Geli?tirme Upgrade Plan?
+
+Haz?rlayan: Codex | Tarih: 2025-11-30 07:26
+Hedef: Sahne a??klamas? panelindeki `/api/translate` ak???n? ve prompt geli?tirme (enhance) katman?n? %100 tutarl?, deterministik ve hataya dayan?kl? hale getirmek.
+
+## Kapsam ve Hedefler
+- Sahne a??klamas? (scene.description) i?in dil tespiti, ?eviri ve prompt geli?tirme ak???n? yeniden tasarlamak.
+- `/frontend/src/app/api/translate/route.ts` ve UI tetik?isi `/frontend/src/components/builder/panels.tsx` (EnhancedTextarea) odakl? iyile?tirme.
+- ?ift hatal? kaynak: bozuk T?rk?e karakter kodlamas? + rastgele enhancement -> deterministik ve do?ru hale getirilecek.
+- ?eviri fallback zincirleri (MyMemory, Lingva, LibreTranslate) i?in g?venilirlik, s?reklilik ve telemetry eklenecek.
+- Prompt geli?tirme eklentisi (theme-based enhancements) rastgele olmadan, ayn? girdiye her zaman ayn? ??kt?y? ?retecek.
+- UI geri bildirimleri (detectedBrand, sceneType vb.) ger?ek metadata ile doldurulacak ya da UI beklentisi ile API cevab? hizalanacak.
+- En az 1000 sat?rl?k, u?tan uca aksiyonlar?, test matrisini ve ??renme ihtiya?lar?n? i?eren bu dok?man ?retildi.
+
+## H?zl? Uygulama Plan? (3 Sprint)
+- Sprint 1: Encoding/regex d?zeltmesi, deterministik enhancement fonksiyonu, API contract (translate/enhance) ?emalar?, UI metadata hizalamas? (only translate endpoint veya enhance-prompt birle?ik).
+- Sprint 2: Retry/backoff/circuit-breaker + telemetry, TR tespiti/normalize pipeline, s?zl?k mod?lerle?tirme ve glossary-hit raporu, temel contract testleri (unit+integration).
+- Sprint 3: UI/UX iyile?tirmeleri (error toast, badge do?rulu?u), e2e determinism testleri, canary + feature flag rollout, load test ve g?zlemlenebilirlik panelleri.
+
+## Hedeflenen Son Durum (Kabul Kriterleri)
+- Ayn? girdi ayn? ortamda her zaman ayn? ??kt? (deterministik enhancement, hash tabanl? se?im).
+- ?eviri sa?lay?c? zinciri: MyMemory (timeout 3s, 1 retry) -> Lingva (3s, 1 retry) -> Libre (4s, 1 retry) -> terminology-only fallback; fallbackChain metadata d?ner.
+- Metadata ?emas? tek: `{wasTranslated, translationMethod, mode, sceneType?, detectedBrand?, detectedModel?, glossaryHits?, fallbackChain?, durationMs}` ve UI bu alanlar? g?sterir.
+- T?m TR karakterleri d?zg?n (UTF-8), regex ka??lar? g?venli, normalizeTurkish pipeline aktif.
+- Test matrisi otomasyonda (unit + integration + e2e determinism) ye?il; load test 100 RPS / 95p < 500ms sa?lan?r.
+- UI hata kopyalar? kullan?c?ya nedeniyle birlikte iletilir; offline/terminology-only modunda bilgilendirici banner.
+
+## Mevcut Ak?? ?zeti (Kod Referanslar?)
+- UI: `frontend/src/components/builder/panels.tsx` i?indeki EnhancedTextarea sahne a??klamas?n? `/api/translate` endpoint'ine g?nderiyor.
+- API: `frontend/src/app/api/translate/route.ts` tek endpoint i?inde hem ?eviri (mode=translate) hem prompt enhancement (mode=enhance) yap?yor.
+- S?zl?k: ?ok b?y?k TR->EN terim listesi (PROMPT_TERMS) ve ek morfolojik kurallar (TURKISH_SUFFIXES) mevcut fakat karakter kodlamas? bozuk.
+- Enhancer: Theme detection ve random se?ilen ??l? enhancement seti (base/quality/atmosphere) ekleniyor, rastgelelik nedeniyle deterministik de?il.
+- Metadata: Translate endpoint'in metadata's? `{ wasTranslated, translationMethod, mode }` d?nd?r?yor; UI ise `detectedBrand`, `detectedModel`, `sceneType` bekliyor (uyumsuz).
+- Alternatif endpoint: `frontend/src/app/api/enhance-prompt/route.ts` var, otomotiv odakl? s?zl?k + metadata d?nd?r?yor fakat UI taraf?ndan kullan?lm?yor.
+- Prompt builder: `frontend/src/lib/prompt-builder.ts` sahne a??klamas?n? config.scene.description olarak prompt'a kat?yor; ?eviri/enhancement sonras? bu alan do?rudan prompt'a gidiyor.
+
+## Kritik Sorunlar (K?sa Liste)
+- Kodlama bozuklu?u: `route.ts` dosyalar?nda T?rk?e karakterler `?`, `?`, `?` vb. olarak bozulmu?; regex s?n?flar? ve s?zl?k e?le?meleri g?venilmez.
+- Regex ka???? yok: PROMPT_TERMS anahtarlar? regex ka???? olmadan `RegExp(turkish, 'gi')` ile kullan?l?yor; ?zel karakter i?eren terimler yanl?? e?le?iyor.
+- Rastgele enhancement: `selectComplementaryEnhancements` Math.random kullan?yor; ayn? girdi farkl? ??kt?lar ?retiyor -> tutarl?l?k kayb?.
+- Metadata uyumsuzlu?u: UI'daki chip'ler (detectedBrand/model/sceneType) translate endpoint'inden gelmiyor; kullan?c?ya bo? veri d?n?yor.
+- Terminology lower-case: `applyPromptTerminology` t?m metni `toLowerCase` yap?yor, ?zel isimler ve c?mle ba?lar? kayboluyor.
+- normalizeTurkish kullan?lm?yor: TR karakter normalizasyonu i?in helper tan?ml? ama ?a?r?lm?yor; tespit ve e?le?me zay?f.
+- Hatal? TR tespiti: `[????????????]` yerine bozuk regex'ler yanl?? pozitif/negatif d?nd?r?yor.
+- API g?venilirli?i yok: Retry, circuit-breaker, cache yok; MyMemory g?nl?k kota a??ld???nda sessizce fallback'a d??m?yor ya da hatay? raporlam?yor.
+- UI state: Translate/enhance d??meleri hata durumunda kullan?c?ya net mesaj g?stermiyor; loader sonras?nda sessiz failure.
+- Test yok: `/api/translate` ve `/api/enhance-prompt` i?in otomatik test/contract testi bulunmuyor.
+
+## ?nerilen Ana ??z?mler
+- Kodlama d?zeltmesi: Her iki API dosyas?n? UTF-8 olarak normalize et; bozuk karakterleri ger?ek T?rk?e harflerle de?i?tir; regex s?n?flar?n? do?rula.
+- S?zl?k g?venli?i: T?m anahtarlar? `escapeRegExp` ile regex g?venli hale getir; uzunluk bazl? s?ralama korunacak.
+- Deterministik enhancement: Math.random yerine giri? metni hash'ine ba?l? deterministik se?im kullan; ayn? input -> ayn? output garantisi.
+- Metadata hizalama: EnhancedTextarea ya `/api/enhance-prompt`'a ta??nacak ya da `/api/translate` metadata'ya brand/sceneType alanlar? eklenecek.
+- Mode ayr??mas?: ?eviri ve geli?tirme ayr? fonksiyonlar ve `mode` switch-case ile net ayr?lacak; istek `mode=translate` iken enhancement asla dokunmayacak.
+- TR tespiti: normalizeTurkish uygulanacak, temiz regex s?n?flar? ile TR varl??? daha sa?lam kontrol edilecek.
+- API dayan?kl?l???: Her d?? ?eviri i?in timeout, retry (exponential backoff), health check ve telemetry ekle; ba?ar?s?zl?kta deterministik terminology-only fallback d?nd?r.
+- S?zl?k mod?lerli?i: PROMPT_TERMS'i tematik mod?llere (kamera, ???k, atmosfer, stil, obje) b?l; bak?m ve test kolayla?s?n.
+- UI feedback: Ba?ar?s?zl?k/hata mesajlar?, fallback y?ntemi ve kullan?lan y?ntem (terminology/mymemory/lingva/libre) g?sterilecek.
+- Test paketi: Unit (dictionary, regex), integration (API), e2e (UI) katmanlar?nda otomasyon planlanacak.
+
+## ?al??ma Paketleri
+- W1 Encoding & Regex: UTF-8 normalize + escapeRegExp + TR tespiti d?zeltme.
+- W2 Determinism: Enhancement se?imlerini hash'e ba?lama, string cleanup kurallar?n? deterministik hale getirme.
+- W3 Metadata & API Contract: UI ile API metadata ?emas?n? e?itleme; Swagger/typing ile garanti alt?na alma.
+- W4 Reliability: Retry/backoff, timeout, fallback s?ralamas?, health telemetry.
+- W5 Data & Dictionary: S?zl?k mod?lerle?tirme, kapsam geni?letme, c?mle kal?plar?, morfoloji kurallar?.
+- W6 QA & Observability: Test matrisleri, sentetik canary, log/metric/tracing.
+
+## Uygulama Ad?mlar? (Teknik) - ?zet
+- Ad?m 1: `route.ts` dosyalar?n? UTF-8 ile yeniden kaydet; bozuk karakterleri otomatik d?zeltme arac? (iconv -f utf-8 -t utf-8//IGNORE) ile kontrol et.
+- Ad?m 2: `escapeRegExp` helper'? ekle ve PROMPT_TERMS/TURKISH_SUFFIXES matcher'lar?nda kullan.
+- Ad?m 3: `normalizeTurkish` fonksiyonunu TR tespiti ve s?zl?k e?le?melerinde aktif kullan; text normalization pipeline kur.
+- Ad?m 4: `isTurkish` regex'ini sadele?tir (`[????????????]` + stop-word listesi) ve unit test ekle.
+- Ad?m 5: `enhancePrompt` i?indeki se?imler i?in `stableChoice(hash(text)+seed)` fonksiyonunu yaz; randomness'i kald?r.
+- Ad?m 6: Metadata ?emas?n? `type TranslateResponseMeta = { wasTranslated:boolean; translationMethod:string; mode:string; sceneType?:string; detectedBrand?:string; detectedModel?:string; glossaryHits?:string[]; fallbackChain:string[] }` ?eklinde sabitle.
+- Ad?m 7: EnhancedTextarea'ya gelen metadata'y? yukar?daki ?emaya g?re render et veya endpoint'i `/api/enhance-prompt` ile birle?tir.
+- Ad?m 8: Retry/backoff i?in `promiseWithRetry` helper; MyMemory->Lingva->Libre s?ras?n? configurable k?l; s?re limitleri (3s/3s/4s).
+- Ad?m 9: Clean-up kurallar?: ?ift virg?l, ?oklu bo?luk, c?mle ba?? b?y?k, ?zel isimleri koruma (title-case opsiyonel).
+- Ad?m 10: Unit/integration testlerini `frontend/tests/api/translate.test.ts` alt?nda yaz; mock fetch ile hata/fallback senaryolar?n? kapsa.
+
+## API Contract (Taslak)
+### POST /api/translate
+- Body: `{ text: string, mode: "translate" | "enhance", seed?: number }`
+- Response 200: `{ success: true, original, enhanced, metadata: { wasTranslated: boolean, translationMethod: "terminology"|"mymemory"|"lingva"|"libretranslate"|"terminology-only", mode, sceneType?: string, detectedBrand?: string, detectedModel?: string, glossaryHits?: string[], fallbackChain: string[], durationMs: number } }`
+- Response 4xx/5xx: `{ success: false, error: string, metadata: { fallbackChain, translationMethod } }` (error toast metni UI'da kullan?l?r).
+
+### POST /api/enhance-prompt (opsiyonel birle?tirme)
+- Body: `{ text: string, mode?: "enhance", seed?: number }`
+- Response ayn? ?ema; otomotiv s?zl??? + sahne tespiti i?in sceneType/detectedBrand alanlar? dolu gelir.
+
+### HTTP kodlar?
+- 200: Ba?ar?l? veya terminology-only fallback.
+- 408: Provider timeout -> fallback denendi, hepsi fail; metadata'da zincir var.
+- 429: Provider rate limit -> otomatik bir sonraki fallback; yine de zincir d?ner.
+- 500: Beklenmeyen i? mant??? hatas?; UI toast + log.
+
+## Deterministic Enhancement ?spec
+- Normalizasyon: trim, tek bo?luk, unicode NFC, lower-case sadece matcher i?in; output case korunur.
+- Hash: FNV-1a 32-bit (veya murmur) `seed = userSeed ?? 1337`; `pick(list, i) => list[(hash + i) % list.length]`.
+- Se?im: baseEnhancements -> qualityEnhancements -> atmosphereEnhancements ayn? s?rada, yinelenen kelime kontrol? deterministic set i?lemiyle yap?l?r.
+- Randomness yok: Math.random yasak; tarihe/CI'ya ba?l? kayma olmayacak.
+- Cleanup pipeline: tek virg?l/bo?luk, leading/trailing virg?l temizli?i, ilk harf b?y?ltme; hash hesaplama cleanup ?ncesi tan?ml? (stabil).
+
+## Encoding & Regex Migrasyon Ad?mlar?
+- T?m `route.ts` dosyalar?n? UTF-8 BOM'suz kaydet; bozuk karakterleri script ile tespit (`rg "�"`).
+- `escapeRegExp` helper'? ekle; PROMPT_TERMS ve TURKISH_SUFFIXES uygulamas?nda kullan.
+- S?zl?k anahtarlar?n? uzunlu?a g?re yeniden s?rala; ayn? anahtarlar? (duplikatlar) script ile raporla.
+- TR tespiti regex: `[??????]` + stop-word listesi; normalizeTurkish ?nce ?a??r, sonra regex.
+- Suffix kurallar?: pattern'leri `new RegExp(escapeRegExp(...), "i")` ile derle; test kapsam? ekle.
+
+## UI Entegrasyon Kontrol Listesi
+- EnhancedTextarea: `/api/translate` cevab?ndaki `metadata.translationMethod`, `fallbackChain`, `glossaryHits`, `sceneType`, `detectedBrand/Model` alanlar?n? badge/toast olarak g?ster.
+- Hata kopyas?: 400/408/500 mesajlar? ayr??; terminology-only fallback'ta sar? bilgi band?.
+- Loading state: iki buton (translate/enhance) i?in disabled + spinner; request iptaline izin ver (AbortController).
+- Tooltips: translationMethod a?klamas?, fallbackChain listesi.
+- Telemetry banner: sadece dev modda g?ster (hangi provider kullan?ld?, s?re).
+
+## QA / Done Definition
+- T?m unit + integration + e2e determinism testleri ye?il; snapshot fark? yok.
+- Ayn? input 20 tekrar ?a??r?da bayt bazl? ayn? output.
+- Rate-limit/timeout senaryolar?nda UI anlaml? geri bildirim veriyor.
+- S?zl?k hit oran? loglan?yor, glossaryHits alan? dolduruluyor.
+- ?eviri uzunluk limiti (8000 char) a??l?rsa uyar? + truncation uygulan?yor; crash yok.
+- CI: lint, type-check, test, coverage raporu; load test raporu manuel ekleniyor.
+
+## Veri ve ??renme ?htiya?lar?
+- TR->EN s?zl?k kapsam?n? sahne/???k/kamera/stil i?in g?ncel kaynaklarla (ShotDeck glossary, CineD lighting terms, art styles) geni?let.
+- Morfolojik kurallar: -de/-da lokatif, -li/-siz s?fatlar, -den/-e y?nelme gibi ekler i?in sa?lam regex'ler ekle; bozuk karakterler temizlensin.
+- Kompozisyon kurallar?: '??te bir', 'leading lines', 'symmetry' gibi kavramlar?n TR varyantlar?n? listele.
+- Ara? markalar? ve modelleri i?in g?ncel y?l versiyonlar? (2025) ekle; otomotiv d??? sahne t?rleri i?in genel s?zl?k ekle.
+- Negatif prompt s?zl???: g?r?lt?/artefact/blur/extra limbs gibi stable diffusion riskleri i?in TR varyantlar? ekle.
+- Test c?mle korpusu: 300+ TR sahne a??klamas?, 300+ karma dil (TR+EN) a??klamas?, 200+ EN a??klamas? dataset'i olu?tur.
+
+## Observability & G?venlik
+- Log: Kullan?lan ?eviri y?ntemi, s?re, fallback zinciri, hata mesajlar?; PII i?ermeyecek ?ekilde sanitize.
+- Metric: success_rate, fallback_rate, avg_latency per provider, enhancement_added_count, deterministic_hash_mismatch (0 olmal?).
+- Trace: Her /api/translate ?a?r?s? i?in span -> provider ?a?r? alt spanlar?; timeouts g?z?ks?n.
+- Rate limit & kota: MyMemory g?nl?k kotas? a??ld???nda circuit-breaker a?, lokal s?zl?k + terminology-only fallback'a ge?.
+- Security: D?? isteklerde User-Agent + timeout; gelen metin i?in boyut limiti (?rn. 8000 karakter) ve HTML/JS injection temizli?i.
+
+## Yay?nlama & Risk Plan?
+- A?ama 1: Kodlama/regex/determinism de?i?ikliklerini feature flag ile devreye al; QA ortam?nda s?zle?me testleri ?al??t?r.
+- A?ama 2: UI metadata hizalama + hata mesajlar?; UX review sonras? prod toggle.
+- A?ama 3: Telemetry + canary testleri; fallback oran? takip edilerek kademeli a??l??.
+- Risk: Kodlama d?zeltmesi s?ras?nda s?zl?kteki anahtarlar de?i?ebilir; regression test ?art.
+
+## Test Matrisi - Genel Bilgilendirme
+A?a??daki test listesi sahne a??klamas? ?eviri + prompt geli?tirme kombinasyonlar?n?, sa?lay?c? fallback'lerini ve UI beklentilerini kapsar. Her sat?r tek bir test senaryosudur.
+
+- [TC-0001] portrait close-up | TR pure | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0002] portrait close-up | TR pure | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0003] portrait close-up | TR pure | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0004] portrait close-up | TR pure | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0005] portrait close-up | TR pure | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0006] portrait close-up | TR pure | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0007] portrait close-up | TR pure | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0008] portrait close-up | TR pure | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0009] portrait close-up | TR pure | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0010] portrait close-up | TR pure | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0011] portrait close-up | TR pure | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0012] portrait close-up | TR pure | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0013] portrait close-up | TR pure | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0014] portrait close-up | TR pure | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0015] portrait close-up | TR pure | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0016] portrait close-up | TR no-diacritics | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0017] portrait close-up | TR no-diacritics | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0018] portrait close-up | TR no-diacritics | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0019] portrait close-up | TR no-diacritics | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0020] portrait close-up | TR no-diacritics | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0021] portrait close-up | TR no-diacritics | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0022] portrait close-up | TR no-diacritics | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0023] portrait close-up | TR no-diacritics | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0024] portrait close-up | TR no-diacritics | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0025] portrait close-up | TR no-diacritics | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0026] portrait close-up | TR no-diacritics | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0027] portrait close-up | TR no-diacritics | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0028] portrait close-up | TR no-diacritics | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0029] portrait close-up | TR no-diacritics | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0030] portrait close-up | TR no-diacritics | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0031] portrait close-up | TR+EN mixed | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0032] portrait close-up | TR+EN mixed | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0033] portrait close-up | TR+EN mixed | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0034] portrait close-up | TR+EN mixed | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0035] portrait close-up | TR+EN mixed | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0036] portrait close-up | TR+EN mixed | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0037] portrait close-up | TR+EN mixed | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0038] portrait close-up | TR+EN mixed | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0039] portrait close-up | TR+EN mixed | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0040] portrait close-up | TR+EN mixed | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0041] portrait close-up | TR+EN mixed | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0042] portrait close-up | TR+EN mixed | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0043] portrait close-up | TR+EN mixed | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0044] portrait close-up | TR+EN mixed | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0045] portrait close-up | TR+EN mixed | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0046] portrait close-up | EN only | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0047] portrait close-up | EN only | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0048] portrait close-up | EN only | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0049] portrait close-up | EN only | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0050] portrait close-up | EN only | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0051] portrait close-up | EN only | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0052] portrait close-up | EN only | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0053] portrait close-up | EN only | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0054] portrait close-up | EN only | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0055] portrait close-up | EN only | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0056] portrait close-up | EN only | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0057] portrait close-up | EN only | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0058] portrait close-up | EN only | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0059] portrait close-up | EN only | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0060] portrait close-up | EN only | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0061] portrait close-up | code-switched | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0062] portrait close-up | code-switched | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0063] portrait close-up | code-switched | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0064] portrait close-up | code-switched | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0065] portrait close-up | code-switched | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0066] portrait close-up | code-switched | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0067] portrait close-up | code-switched | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0068] portrait close-up | code-switched | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0069] portrait close-up | code-switched | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0070] portrait close-up | code-switched | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0071] portrait close-up | code-switched | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0072] portrait close-up | code-switched | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0073] portrait close-up | code-switched | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0074] portrait close-up | code-switched | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0075] portrait close-up | code-switched | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0076] portrait close-up | emoji+numeral | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0077] portrait close-up | emoji+numeral | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0078] portrait close-up | emoji+numeral | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0079] portrait close-up | emoji+numeral | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0080] portrait close-up | emoji+numeral | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0081] portrait close-up | emoji+numeral | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0082] portrait close-up | emoji+numeral | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0083] portrait close-up | emoji+numeral | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0084] portrait close-up | emoji+numeral | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0085] portrait close-up | emoji+numeral | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0086] portrait close-up | emoji+numeral | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0087] portrait close-up | emoji+numeral | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0088] portrait close-up | emoji+numeral | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0089] portrait close-up | emoji+numeral | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0090] portrait close-up | emoji+numeral | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0091] landscape sunrise | TR pure | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0092] landscape sunrise | TR pure | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0093] landscape sunrise | TR pure | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0094] landscape sunrise | TR pure | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0095] landscape sunrise | TR pure | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0096] landscape sunrise | TR pure | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0097] landscape sunrise | TR pure | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0098] landscape sunrise | TR pure | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0099] landscape sunrise | TR pure | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0100] landscape sunrise | TR pure | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0101] landscape sunrise | TR pure | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0102] landscape sunrise | TR pure | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0103] landscape sunrise | TR pure | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0104] landscape sunrise | TR pure | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0105] landscape sunrise | TR pure | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0106] landscape sunrise | TR no-diacritics | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0107] landscape sunrise | TR no-diacritics | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0108] landscape sunrise | TR no-diacritics | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0109] landscape sunrise | TR no-diacritics | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0110] landscape sunrise | TR no-diacritics | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0111] landscape sunrise | TR no-diacritics | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0112] landscape sunrise | TR no-diacritics | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0113] landscape sunrise | TR no-diacritics | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0114] landscape sunrise | TR no-diacritics | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0115] landscape sunrise | TR no-diacritics | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0116] landscape sunrise | TR no-diacritics | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0117] landscape sunrise | TR no-diacritics | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0118] landscape sunrise | TR no-diacritics | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0119] landscape sunrise | TR no-diacritics | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0120] landscape sunrise | TR no-diacritics | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0121] landscape sunrise | TR+EN mixed | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0122] landscape sunrise | TR+EN mixed | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0123] landscape sunrise | TR+EN mixed | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0124] landscape sunrise | TR+EN mixed | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0125] landscape sunrise | TR+EN mixed | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0126] landscape sunrise | TR+EN mixed | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0127] landscape sunrise | TR+EN mixed | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0128] landscape sunrise | TR+EN mixed | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0129] landscape sunrise | TR+EN mixed | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0130] landscape sunrise | TR+EN mixed | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0131] landscape sunrise | TR+EN mixed | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0132] landscape sunrise | TR+EN mixed | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0133] landscape sunrise | TR+EN mixed | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0134] landscape sunrise | TR+EN mixed | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0135] landscape sunrise | TR+EN mixed | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0136] landscape sunrise | EN only | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0137] landscape sunrise | EN only | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0138] landscape sunrise | EN only | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0139] landscape sunrise | EN only | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0140] landscape sunrise | EN only | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0141] landscape sunrise | EN only | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0142] landscape sunrise | EN only | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0143] landscape sunrise | EN only | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0144] landscape sunrise | EN only | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0145] landscape sunrise | EN only | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0146] landscape sunrise | EN only | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0147] landscape sunrise | EN only | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0148] landscape sunrise | EN only | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0149] landscape sunrise | EN only | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0150] landscape sunrise | EN only | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0151] landscape sunrise | code-switched | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0152] landscape sunrise | code-switched | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0153] landscape sunrise | code-switched | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0154] landscape sunrise | code-switched | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0155] landscape sunrise | code-switched | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0156] landscape sunrise | code-switched | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0157] landscape sunrise | code-switched | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0158] landscape sunrise | code-switched | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0159] landscape sunrise | code-switched | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0160] landscape sunrise | code-switched | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0161] landscape sunrise | code-switched | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0162] landscape sunrise | code-switched | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0163] landscape sunrise | code-switched | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0164] landscape sunrise | code-switched | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0165] landscape sunrise | code-switched | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0166] landscape sunrise | emoji+numeral | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0167] landscape sunrise | emoji+numeral | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0168] landscape sunrise | emoji+numeral | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0169] landscape sunrise | emoji+numeral | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0170] landscape sunrise | emoji+numeral | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0171] landscape sunrise | emoji+numeral | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0172] landscape sunrise | emoji+numeral | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0173] landscape sunrise | emoji+numeral | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0174] landscape sunrise | emoji+numeral | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0175] landscape sunrise | emoji+numeral | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0176] landscape sunrise | emoji+numeral | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0177] landscape sunrise | emoji+numeral | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0178] landscape sunrise | emoji+numeral | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0179] landscape sunrise | emoji+numeral | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0180] landscape sunrise | emoji+numeral | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0181] urban night | TR pure | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0182] urban night | TR pure | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0183] urban night | TR pure | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0184] urban night | TR pure | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0185] urban night | TR pure | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0186] urban night | TR pure | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0187] urban night | TR pure | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0188] urban night | TR pure | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0189] urban night | TR pure | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0190] urban night | TR pure | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0191] urban night | TR pure | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0192] urban night | TR pure | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0193] urban night | TR pure | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0194] urban night | TR pure | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0195] urban night | TR pure | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0196] urban night | TR no-diacritics | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0197] urban night | TR no-diacritics | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0198] urban night | TR no-diacritics | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0199] urban night | TR no-diacritics | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0200] urban night | TR no-diacritics | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0201] urban night | TR no-diacritics | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0202] urban night | TR no-diacritics | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0203] urban night | TR no-diacritics | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0204] urban night | TR no-diacritics | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0205] urban night | TR no-diacritics | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0206] urban night | TR no-diacritics | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0207] urban night | TR no-diacritics | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0208] urban night | TR no-diacritics | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0209] urban night | TR no-diacritics | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0210] urban night | TR no-diacritics | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0211] urban night | TR+EN mixed | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0212] urban night | TR+EN mixed | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0213] urban night | TR+EN mixed | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0214] urban night | TR+EN mixed | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0215] urban night | TR+EN mixed | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0216] urban night | TR+EN mixed | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0217] urban night | TR+EN mixed | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0218] urban night | TR+EN mixed | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0219] urban night | TR+EN mixed | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0220] urban night | TR+EN mixed | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0221] urban night | TR+EN mixed | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0222] urban night | TR+EN mixed | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0223] urban night | TR+EN mixed | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0224] urban night | TR+EN mixed | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0225] urban night | TR+EN mixed | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0226] urban night | EN only | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0227] urban night | EN only | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0228] urban night | EN only | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0229] urban night | EN only | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0230] urban night | EN only | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0231] urban night | EN only | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0232] urban night | EN only | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0233] urban night | EN only | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0234] urban night | EN only | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0235] urban night | EN only | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0236] urban night | EN only | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0237] urban night | EN only | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0238] urban night | EN only | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0239] urban night | EN only | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0240] urban night | EN only | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0241] urban night | code-switched | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0242] urban night | code-switched | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0243] urban night | code-switched | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0244] urban night | code-switched | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0245] urban night | code-switched | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0246] urban night | code-switched | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0247] urban night | code-switched | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0248] urban night | code-switched | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0249] urban night | code-switched | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0250] urban night | code-switched | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0251] urban night | code-switched | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0252] urban night | code-switched | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0253] urban night | code-switched | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0254] urban night | code-switched | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0255] urban night | code-switched | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0256] urban night | emoji+numeral | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0257] urban night | emoji+numeral | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0258] urban night | emoji+numeral | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0259] urban night | emoji+numeral | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0260] urban night | emoji+numeral | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0261] urban night | emoji+numeral | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0262] urban night | emoji+numeral | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0263] urban night | emoji+numeral | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0264] urban night | emoji+numeral | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0265] urban night | emoji+numeral | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0266] urban night | emoji+numeral | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0267] urban night | emoji+numeral | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0268] urban night | emoji+numeral | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0269] urban night | emoji+numeral | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0270] urban night | emoji+numeral | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0271] fantasy castle | TR pure | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0272] fantasy castle | TR pure | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0273] fantasy castle | TR pure | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0274] fantasy castle | TR pure | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0275] fantasy castle | TR pure | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0276] fantasy castle | TR pure | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0277] fantasy castle | TR pure | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0278] fantasy castle | TR pure | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0279] fantasy castle | TR pure | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0280] fantasy castle | TR pure | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0281] fantasy castle | TR pure | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0282] fantasy castle | TR pure | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0283] fantasy castle | TR pure | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0284] fantasy castle | TR pure | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0285] fantasy castle | TR pure | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0286] fantasy castle | TR no-diacritics | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0287] fantasy castle | TR no-diacritics | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0288] fantasy castle | TR no-diacritics | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0289] fantasy castle | TR no-diacritics | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0290] fantasy castle | TR no-diacritics | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0291] fantasy castle | TR no-diacritics | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0292] fantasy castle | TR no-diacritics | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0293] fantasy castle | TR no-diacritics | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0294] fantasy castle | TR no-diacritics | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0295] fantasy castle | TR no-diacritics | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0296] fantasy castle | TR no-diacritics | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0297] fantasy castle | TR no-diacritics | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0298] fantasy castle | TR no-diacritics | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0299] fantasy castle | TR no-diacritics | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0300] fantasy castle | TR no-diacritics | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0301] fantasy castle | TR+EN mixed | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0302] fantasy castle | TR+EN mixed | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0303] fantasy castle | TR+EN mixed | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0304] fantasy castle | TR+EN mixed | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0305] fantasy castle | TR+EN mixed | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0306] fantasy castle | TR+EN mixed | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0307] fantasy castle | TR+EN mixed | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0308] fantasy castle | TR+EN mixed | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0309] fantasy castle | TR+EN mixed | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0310] fantasy castle | TR+EN mixed | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0311] fantasy castle | TR+EN mixed | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0312] fantasy castle | TR+EN mixed | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0313] fantasy castle | TR+EN mixed | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0314] fantasy castle | TR+EN mixed | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0315] fantasy castle | TR+EN mixed | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0316] fantasy castle | EN only | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0317] fantasy castle | EN only | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0318] fantasy castle | EN only | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0319] fantasy castle | EN only | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0320] fantasy castle | EN only | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0321] fantasy castle | EN only | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0322] fantasy castle | EN only | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0323] fantasy castle | EN only | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0324] fantasy castle | EN only | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0325] fantasy castle | EN only | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0326] fantasy castle | EN only | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0327] fantasy castle | EN only | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0328] fantasy castle | EN only | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0329] fantasy castle | EN only | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0330] fantasy castle | EN only | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0331] fantasy castle | code-switched | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0332] fantasy castle | code-switched | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0333] fantasy castle | code-switched | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0334] fantasy castle | code-switched | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0335] fantasy castle | code-switched | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0336] fantasy castle | code-switched | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0337] fantasy castle | code-switched | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0338] fantasy castle | code-switched | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0339] fantasy castle | code-switched | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0340] fantasy castle | code-switched | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0341] fantasy castle | code-switched | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0342] fantasy castle | code-switched | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0343] fantasy castle | code-switched | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0344] fantasy castle | code-switched | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0345] fantasy castle | code-switched | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0346] fantasy castle | emoji+numeral | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0347] fantasy castle | emoji+numeral | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0348] fantasy castle | emoji+numeral | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0349] fantasy castle | emoji+numeral | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0350] fantasy castle | emoji+numeral | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0351] fantasy castle | emoji+numeral | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0352] fantasy castle | emoji+numeral | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0353] fantasy castle | emoji+numeral | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0354] fantasy castle | emoji+numeral | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0355] fantasy castle | emoji+numeral | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0356] fantasy castle | emoji+numeral | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0357] fantasy castle | emoji+numeral | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0358] fantasy castle | emoji+numeral | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0359] fantasy castle | emoji+numeral | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0360] fantasy castle | emoji+numeral | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0361] sci-fi hangar | TR pure | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0362] sci-fi hangar | TR pure | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0363] sci-fi hangar | TR pure | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0364] sci-fi hangar | TR pure | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0365] sci-fi hangar | TR pure | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0366] sci-fi hangar | TR pure | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0367] sci-fi hangar | TR pure | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0368] sci-fi hangar | TR pure | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0369] sci-fi hangar | TR pure | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0370] sci-fi hangar | TR pure | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0371] sci-fi hangar | TR pure | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0372] sci-fi hangar | TR pure | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0373] sci-fi hangar | TR pure | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0374] sci-fi hangar | TR pure | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0375] sci-fi hangar | TR pure | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0376] sci-fi hangar | TR no-diacritics | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0377] sci-fi hangar | TR no-diacritics | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0378] sci-fi hangar | TR no-diacritics | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0379] sci-fi hangar | TR no-diacritics | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0380] sci-fi hangar | TR no-diacritics | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0381] sci-fi hangar | TR no-diacritics | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0382] sci-fi hangar | TR no-diacritics | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0383] sci-fi hangar | TR no-diacritics | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0384] sci-fi hangar | TR no-diacritics | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0385] sci-fi hangar | TR no-diacritics | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0386] sci-fi hangar | TR no-diacritics | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0387] sci-fi hangar | TR no-diacritics | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0388] sci-fi hangar | TR no-diacritics | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0389] sci-fi hangar | TR no-diacritics | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0390] sci-fi hangar | TR no-diacritics | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0391] sci-fi hangar | TR+EN mixed | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0392] sci-fi hangar | TR+EN mixed | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0393] sci-fi hangar | TR+EN mixed | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0394] sci-fi hangar | TR+EN mixed | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0395] sci-fi hangar | TR+EN mixed | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0396] sci-fi hangar | TR+EN mixed | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0397] sci-fi hangar | TR+EN mixed | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0398] sci-fi hangar | TR+EN mixed | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0399] sci-fi hangar | TR+EN mixed | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0400] sci-fi hangar | TR+EN mixed | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0401] sci-fi hangar | TR+EN mixed | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0402] sci-fi hangar | TR+EN mixed | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0403] sci-fi hangar | TR+EN mixed | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0404] sci-fi hangar | TR+EN mixed | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0405] sci-fi hangar | TR+EN mixed | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0406] sci-fi hangar | EN only | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0407] sci-fi hangar | EN only | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0408] sci-fi hangar | EN only | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0409] sci-fi hangar | EN only | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0410] sci-fi hangar | EN only | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0411] sci-fi hangar | EN only | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0412] sci-fi hangar | EN only | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0413] sci-fi hangar | EN only | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0414] sci-fi hangar | EN only | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0415] sci-fi hangar | EN only | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0416] sci-fi hangar | EN only | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0417] sci-fi hangar | EN only | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0418] sci-fi hangar | EN only | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0419] sci-fi hangar | EN only | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0420] sci-fi hangar | EN only | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0421] sci-fi hangar | code-switched | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0422] sci-fi hangar | code-switched | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0423] sci-fi hangar | code-switched | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0424] sci-fi hangar | code-switched | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0425] sci-fi hangar | code-switched | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0426] sci-fi hangar | code-switched | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0427] sci-fi hangar | code-switched | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0428] sci-fi hangar | code-switched | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0429] sci-fi hangar | code-switched | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0430] sci-fi hangar | code-switched | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0431] sci-fi hangar | code-switched | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0432] sci-fi hangar | code-switched | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0433] sci-fi hangar | code-switched | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0434] sci-fi hangar | code-switched | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0435] sci-fi hangar | code-switched | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0436] sci-fi hangar | emoji+numeral | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0437] sci-fi hangar | emoji+numeral | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0438] sci-fi hangar | emoji+numeral | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0439] sci-fi hangar | emoji+numeral | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0440] sci-fi hangar | emoji+numeral | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0441] sci-fi hangar | emoji+numeral | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0442] sci-fi hangar | emoji+numeral | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0443] sci-fi hangar | emoji+numeral | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0444] sci-fi hangar | emoji+numeral | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0445] sci-fi hangar | emoji+numeral | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0446] sci-fi hangar | emoji+numeral | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0447] sci-fi hangar | emoji+numeral | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0448] sci-fi hangar | emoji+numeral | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0449] sci-fi hangar | emoji+numeral | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0450] sci-fi hangar | emoji+numeral | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0451] horror alley | TR pure | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0452] horror alley | TR pure | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0453] horror alley | TR pure | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0454] horror alley | TR pure | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0455] horror alley | TR pure | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0456] horror alley | TR pure | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0457] horror alley | TR pure | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0458] horror alley | TR pure | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0459] horror alley | TR pure | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0460] horror alley | TR pure | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0461] horror alley | TR pure | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0462] horror alley | TR pure | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0463] horror alley | TR pure | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0464] horror alley | TR pure | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0465] horror alley | TR pure | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0466] horror alley | TR no-diacritics | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0467] horror alley | TR no-diacritics | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0468] horror alley | TR no-diacritics | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0469] horror alley | TR no-diacritics | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0470] horror alley | TR no-diacritics | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0471] horror alley | TR no-diacritics | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0472] horror alley | TR no-diacritics | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0473] horror alley | TR no-diacritics | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0474] horror alley | TR no-diacritics | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0475] horror alley | TR no-diacritics | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0476] horror alley | TR no-diacritics | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0477] horror alley | TR no-diacritics | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0478] horror alley | TR no-diacritics | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0479] horror alley | TR no-diacritics | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0480] horror alley | TR no-diacritics | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0481] horror alley | TR+EN mixed | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0482] horror alley | TR+EN mixed | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0483] horror alley | TR+EN mixed | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0484] horror alley | TR+EN mixed | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0485] horror alley | TR+EN mixed | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0486] horror alley | TR+EN mixed | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0487] horror alley | TR+EN mixed | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0488] horror alley | TR+EN mixed | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0489] horror alley | TR+EN mixed | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0490] horror alley | TR+EN mixed | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0491] horror alley | TR+EN mixed | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0492] horror alley | TR+EN mixed | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0493] horror alley | TR+EN mixed | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0494] horror alley | TR+EN mixed | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0495] horror alley | TR+EN mixed | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0496] horror alley | EN only | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0497] horror alley | EN only | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0498] horror alley | EN only | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0499] horror alley | EN only | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0500] horror alley | EN only | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0501] horror alley | EN only | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0502] horror alley | EN only | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0503] horror alley | EN only | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0504] horror alley | EN only | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0505] horror alley | EN only | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0506] horror alley | EN only | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0507] horror alley | EN only | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0508] horror alley | EN only | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0509] horror alley | EN only | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0510] horror alley | EN only | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0511] horror alley | code-switched | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0512] horror alley | code-switched | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0513] horror alley | code-switched | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0514] horror alley | code-switched | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0515] horror alley | code-switched | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0516] horror alley | code-switched | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0517] horror alley | code-switched | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0518] horror alley | code-switched | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0519] horror alley | code-switched | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0520] horror alley | code-switched | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0521] horror alley | code-switched | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0522] horror alley | code-switched | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0523] horror alley | code-switched | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0524] horror alley | code-switched | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0525] horror alley | code-switched | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0526] horror alley | emoji+numeral | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0527] horror alley | emoji+numeral | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0528] horror alley | emoji+numeral | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0529] horror alley | emoji+numeral | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0530] horror alley | emoji+numeral | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0531] horror alley | emoji+numeral | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0532] horror alley | emoji+numeral | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0533] horror alley | emoji+numeral | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0534] horror alley | emoji+numeral | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0535] horror alley | emoji+numeral | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0536] horror alley | emoji+numeral | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0537] horror alley | emoji+numeral | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0538] horror alley | emoji+numeral | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0539] horror alley | emoji+numeral | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0540] horror alley | emoji+numeral | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0541] romantic sunset | TR pure | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0542] romantic sunset | TR pure | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0543] romantic sunset | TR pure | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0544] romantic sunset | TR pure | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0545] romantic sunset | TR pure | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0546] romantic sunset | TR pure | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0547] romantic sunset | TR pure | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0548] romantic sunset | TR pure | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0549] romantic sunset | TR pure | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0550] romantic sunset | TR pure | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0551] romantic sunset | TR pure | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0552] romantic sunset | TR pure | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0553] romantic sunset | TR pure | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0554] romantic sunset | TR pure | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0555] romantic sunset | TR pure | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0556] romantic sunset | TR no-diacritics | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0557] romantic sunset | TR no-diacritics | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0558] romantic sunset | TR no-diacritics | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0559] romantic sunset | TR no-diacritics | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0560] romantic sunset | TR no-diacritics | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0561] romantic sunset | TR no-diacritics | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0562] romantic sunset | TR no-diacritics | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0563] romantic sunset | TR no-diacritics | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0564] romantic sunset | TR no-diacritics | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0565] romantic sunset | TR no-diacritics | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0566] romantic sunset | TR no-diacritics | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0567] romantic sunset | TR no-diacritics | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0568] romantic sunset | TR no-diacritics | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0569] romantic sunset | TR no-diacritics | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0570] romantic sunset | TR no-diacritics | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0571] romantic sunset | TR+EN mixed | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0572] romantic sunset | TR+EN mixed | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0573] romantic sunset | TR+EN mixed | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0574] romantic sunset | TR+EN mixed | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0575] romantic sunset | TR+EN mixed | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0576] romantic sunset | TR+EN mixed | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0577] romantic sunset | TR+EN mixed | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0578] romantic sunset | TR+EN mixed | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0579] romantic sunset | TR+EN mixed | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0580] romantic sunset | TR+EN mixed | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0581] romantic sunset | TR+EN mixed | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0582] romantic sunset | TR+EN mixed | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0583] romantic sunset | TR+EN mixed | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0584] romantic sunset | TR+EN mixed | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0585] romantic sunset | TR+EN mixed | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0586] romantic sunset | EN only | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0587] romantic sunset | EN only | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0588] romantic sunset | EN only | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0589] romantic sunset | EN only | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0590] romantic sunset | EN only | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0591] romantic sunset | EN only | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0592] romantic sunset | EN only | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0593] romantic sunset | EN only | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0594] romantic sunset | EN only | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0595] romantic sunset | EN only | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0596] romantic sunset | EN only | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0597] romantic sunset | EN only | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0598] romantic sunset | EN only | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0599] romantic sunset | EN only | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0600] romantic sunset | EN only | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0601] romantic sunset | code-switched | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0602] romantic sunset | code-switched | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0603] romantic sunset | code-switched | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0604] romantic sunset | code-switched | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0605] romantic sunset | code-switched | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0606] romantic sunset | code-switched | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0607] romantic sunset | code-switched | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0608] romantic sunset | code-switched | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0609] romantic sunset | code-switched | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0610] romantic sunset | code-switched | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0611] romantic sunset | code-switched | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0612] romantic sunset | code-switched | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0613] romantic sunset | code-switched | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0614] romantic sunset | code-switched | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0615] romantic sunset | code-switched | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0616] romantic sunset | emoji+numeral | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0617] romantic sunset | emoji+numeral | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0618] romantic sunset | emoji+numeral | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0619] romantic sunset | emoji+numeral | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0620] romantic sunset | emoji+numeral | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0621] romantic sunset | emoji+numeral | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0622] romantic sunset | emoji+numeral | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0623] romantic sunset | emoji+numeral | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0624] romantic sunset | emoji+numeral | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0625] romantic sunset | emoji+numeral | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0626] romantic sunset | emoji+numeral | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0627] romantic sunset | emoji+numeral | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0628] romantic sunset | emoji+numeral | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0629] romantic sunset | emoji+numeral | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0630] romantic sunset | emoji+numeral | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0631] product tabletop | TR pure | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0632] product tabletop | TR pure | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0633] product tabletop | TR pure | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0634] product tabletop | TR pure | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0635] product tabletop | TR pure | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0636] product tabletop | TR pure | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0637] product tabletop | TR pure | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0638] product tabletop | TR pure | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0639] product tabletop | TR pure | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0640] product tabletop | TR pure | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0641] product tabletop | TR pure | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0642] product tabletop | TR pure | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0643] product tabletop | TR pure | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0644] product tabletop | TR pure | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0645] product tabletop | TR pure | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0646] product tabletop | TR no-diacritics | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0647] product tabletop | TR no-diacritics | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0648] product tabletop | TR no-diacritics | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0649] product tabletop | TR no-diacritics | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0650] product tabletop | TR no-diacritics | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0651] product tabletop | TR no-diacritics | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0652] product tabletop | TR no-diacritics | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0653] product tabletop | TR no-diacritics | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0654] product tabletop | TR no-diacritics | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0655] product tabletop | TR no-diacritics | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0656] product tabletop | TR no-diacritics | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0657] product tabletop | TR no-diacritics | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0658] product tabletop | TR no-diacritics | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0659] product tabletop | TR no-diacritics | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0660] product tabletop | TR no-diacritics | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0661] product tabletop | TR+EN mixed | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0662] product tabletop | TR+EN mixed | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0663] product tabletop | TR+EN mixed | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0664] product tabletop | TR+EN mixed | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0665] product tabletop | TR+EN mixed | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0666] product tabletop | TR+EN mixed | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0667] product tabletop | TR+EN mixed | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0668] product tabletop | TR+EN mixed | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0669] product tabletop | TR+EN mixed | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0670] product tabletop | TR+EN mixed | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0671] product tabletop | TR+EN mixed | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0672] product tabletop | TR+EN mixed | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0673] product tabletop | TR+EN mixed | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0674] product tabletop | TR+EN mixed | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0675] product tabletop | TR+EN mixed | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0676] product tabletop | EN only | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0677] product tabletop | EN only | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0678] product tabletop | EN only | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0679] product tabletop | EN only | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0680] product tabletop | EN only | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0681] product tabletop | EN only | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0682] product tabletop | EN only | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0683] product tabletop | EN only | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0684] product tabletop | EN only | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0685] product tabletop | EN only | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0686] product tabletop | EN only | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0687] product tabletop | EN only | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0688] product tabletop | EN only | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0689] product tabletop | EN only | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0690] product tabletop | EN only | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0691] product tabletop | code-switched | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0692] product tabletop | code-switched | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0693] product tabletop | code-switched | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0694] product tabletop | code-switched | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0695] product tabletop | code-switched | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0696] product tabletop | code-switched | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0697] product tabletop | code-switched | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0698] product tabletop | code-switched | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0699] product tabletop | code-switched | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0700] product tabletop | code-switched | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0701] product tabletop | code-switched | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0702] product tabletop | code-switched | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0703] product tabletop | code-switched | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0704] product tabletop | code-switched | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0705] product tabletop | code-switched | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0706] product tabletop | emoji+numeral | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0707] product tabletop | emoji+numeral | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0708] product tabletop | emoji+numeral | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0709] product tabletop | emoji+numeral | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0710] product tabletop | emoji+numeral | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0711] product tabletop | emoji+numeral | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0712] product tabletop | emoji+numeral | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0713] product tabletop | emoji+numeral | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0714] product tabletop | emoji+numeral | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0715] product tabletop | emoji+numeral | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0716] product tabletop | emoji+numeral | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0717] product tabletop | emoji+numeral | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0718] product tabletop | emoji+numeral | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0719] product tabletop | emoji+numeral | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0720] product tabletop | emoji+numeral | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0721] macro texture | TR pure | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0722] macro texture | TR pure | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0723] macro texture | TR pure | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0724] macro texture | TR pure | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0725] macro texture | TR pure | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0726] macro texture | TR pure | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0727] macro texture | TR pure | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0728] macro texture | TR pure | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0729] macro texture | TR pure | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0730] macro texture | TR pure | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0731] macro texture | TR pure | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0732] macro texture | TR pure | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0733] macro texture | TR pure | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0734] macro texture | TR pure | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0735] macro texture | TR pure | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0736] macro texture | TR no-diacritics | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0737] macro texture | TR no-diacritics | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0738] macro texture | TR no-diacritics | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0739] macro texture | TR no-diacritics | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0740] macro texture | TR no-diacritics | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0741] macro texture | TR no-diacritics | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0742] macro texture | TR no-diacritics | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0743] macro texture | TR no-diacritics | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0744] macro texture | TR no-diacritics | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0745] macro texture | TR no-diacritics | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0746] macro texture | TR no-diacritics | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0747] macro texture | TR no-diacritics | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0748] macro texture | TR no-diacritics | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0749] macro texture | TR no-diacritics | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0750] macro texture | TR no-diacritics | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0751] macro texture | TR+EN mixed | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0752] macro texture | TR+EN mixed | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0753] macro texture | TR+EN mixed | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0754] macro texture | TR+EN mixed | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0755] macro texture | TR+EN mixed | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0756] macro texture | TR+EN mixed | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0757] macro texture | TR+EN mixed | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0758] macro texture | TR+EN mixed | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0759] macro texture | TR+EN mixed | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0760] macro texture | TR+EN mixed | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0761] macro texture | TR+EN mixed | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0762] macro texture | TR+EN mixed | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0763] macro texture | TR+EN mixed | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0764] macro texture | TR+EN mixed | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0765] macro texture | TR+EN mixed | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0766] macro texture | EN only | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0767] macro texture | EN only | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0768] macro texture | EN only | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0769] macro texture | EN only | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0770] macro texture | EN only | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0771] macro texture | EN only | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0772] macro texture | EN only | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0773] macro texture | EN only | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0774] macro texture | EN only | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0775] macro texture | EN only | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0776] macro texture | EN only | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0777] macro texture | EN only | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0778] macro texture | EN only | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0779] macro texture | EN only | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0780] macro texture | EN only | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0781] macro texture | code-switched | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0782] macro texture | code-switched | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0783] macro texture | code-switched | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0784] macro texture | code-switched | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0785] macro texture | code-switched | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0786] macro texture | code-switched | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0787] macro texture | code-switched | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0788] macro texture | code-switched | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0789] macro texture | code-switched | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0790] macro texture | code-switched | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0791] macro texture | code-switched | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0792] macro texture | code-switched | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0793] macro texture | code-switched | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0794] macro texture | code-switched | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0795] macro texture | code-switched | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0796] macro texture | emoji+numeral | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0797] macro texture | emoji+numeral | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0798] macro texture | emoji+numeral | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0799] macro texture | emoji+numeral | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0800] macro texture | emoji+numeral | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0801] macro texture | emoji+numeral | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0802] macro texture | emoji+numeral | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0803] macro texture | emoji+numeral | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0804] macro texture | emoji+numeral | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0805] macro texture | emoji+numeral | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0806] macro texture | emoji+numeral | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0807] macro texture | emoji+numeral | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0808] macro texture | emoji+numeral | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0809] macro texture | emoji+numeral | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0810] macro texture | emoji+numeral | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0811] interior daylight | TR pure | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0812] interior daylight | TR pure | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0813] interior daylight | TR pure | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0814] interior daylight | TR pure | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0815] interior daylight | TR pure | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0816] interior daylight | TR pure | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0817] interior daylight | TR pure | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0818] interior daylight | TR pure | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0819] interior daylight | TR pure | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0820] interior daylight | TR pure | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0821] interior daylight | TR pure | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0822] interior daylight | TR pure | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0823] interior daylight | TR pure | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0824] interior daylight | TR pure | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0825] interior daylight | TR pure | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0826] interior daylight | TR no-diacritics | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0827] interior daylight | TR no-diacritics | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0828] interior daylight | TR no-diacritics | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0829] interior daylight | TR no-diacritics | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0830] interior daylight | TR no-diacritics | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0831] interior daylight | TR no-diacritics | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0832] interior daylight | TR no-diacritics | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0833] interior daylight | TR no-diacritics | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0834] interior daylight | TR no-diacritics | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0835] interior daylight | TR no-diacritics | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0836] interior daylight | TR no-diacritics | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0837] interior daylight | TR no-diacritics | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0838] interior daylight | TR no-diacritics | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0839] interior daylight | TR no-diacritics | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0840] interior daylight | TR no-diacritics | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0841] interior daylight | TR+EN mixed | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0842] interior daylight | TR+EN mixed | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0843] interior daylight | TR+EN mixed | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0844] interior daylight | TR+EN mixed | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0845] interior daylight | TR+EN mixed | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0846] interior daylight | TR+EN mixed | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0847] interior daylight | TR+EN mixed | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0848] interior daylight | TR+EN mixed | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0849] interior daylight | TR+EN mixed | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0850] interior daylight | TR+EN mixed | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0851] interior daylight | TR+EN mixed | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0852] interior daylight | TR+EN mixed | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0853] interior daylight | TR+EN mixed | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0854] interior daylight | TR+EN mixed | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0855] interior daylight | TR+EN mixed | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0856] interior daylight | EN only | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0857] interior daylight | EN only | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0858] interior daylight | EN only | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0859] interior daylight | EN only | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0860] interior daylight | EN only | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0861] interior daylight | EN only | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0862] interior daylight | EN only | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0863] interior daylight | EN only | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0864] interior daylight | EN only | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0865] interior daylight | EN only | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0866] interior daylight | EN only | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0867] interior daylight | EN only | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0868] interior daylight | EN only | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0869] interior daylight | EN only | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0870] interior daylight | EN only | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0871] interior daylight | code-switched | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0872] interior daylight | code-switched | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0873] interior daylight | code-switched | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0874] interior daylight | code-switched | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0875] interior daylight | code-switched | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0876] interior daylight | code-switched | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0877] interior daylight | code-switched | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0878] interior daylight | code-switched | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0879] interior daylight | code-switched | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0880] interior daylight | code-switched | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0881] interior daylight | code-switched | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0882] interior daylight | code-switched | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0883] interior daylight | code-switched | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0884] interior daylight | code-switched | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0885] interior daylight | code-switched | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0886] interior daylight | emoji+numeral | mode=translate | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0887] interior daylight | emoji+numeral | mode=translate | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0888] interior daylight | emoji+numeral | mode=translate | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0889] interior daylight | emoji+numeral | mode=translate | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0890] interior daylight | emoji+numeral | mode=translate | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0891] interior daylight | emoji+numeral | mode=enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0892] interior daylight | emoji+numeral | mode=enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0893] interior daylight | emoji+numeral | mode=enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0894] interior daylight | emoji+numeral | mode=enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0895] interior daylight | emoji+numeral | mode=enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0896] interior daylight | emoji+numeral | mode=translate_then_enhance | MyMemory success | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0897] interior daylight | emoji+numeral | mode=translate_then_enhance | MyMemory timeout -> Lingva | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0898] interior daylight | emoji+numeral | mode=translate_then_enhance | Lingva 503 -> Libre | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0899] interior daylight | emoji+numeral | mode=translate_then_enhance | All fail -> terminology | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0900] interior daylight | emoji+numeral | mode=translate_then_enhance | Offline glossary only | Beklenti: deterministik ?ngilizce ??kt?, temiz imla, metadata doldurulmu?, sahne anlam? korunmu?.
+- [TC-0901] Stress | 5k-char paragraph | mode=enhance | All fail -> terminology | Beklenti: truncation/limit uygulanm??, crash yok, deterministik temizlik.
+- [TC-0902] Stress | multi-line with bullets | mode=enhance | All fail -> terminology | Beklenti: truncation/limit uygulanm??, crash yok, deterministik temizlik.
+- [TC-0903] Stress | json-like blob | mode=enhance | All fail -> terminology | Beklenti: truncation/limit uygulanm??, crash yok, deterministik temizlik.
+- [TC-0904] Stress | markdown with headings | mode=enhance | All fail -> terminology | Beklenti: truncation/limit uygulanm??, crash yok, deterministik temizlik.
+- [TC-0905] Stress | html tags present | mode=enhance | All fail -> terminology | Beklenti: truncation/limit uygulanm??, crash yok, deterministik temizlik.
+- [TC-0906] Cleanup | double commas | mode=translate | terminology-only | Beklenti: ??kt? tek bo?luk, tek virg?l, ba? harf b?y?k, ?zel isim korunur.
+- [TC-0907] Cleanup | extra spaces | mode=translate | terminology-only | Beklenti: ??kt? tek bo?luk, tek virg?l, ba? harf b?y?k, ?zel isim korunur.
+- [TC-0908] Cleanup | mixed casing | mode=translate | terminology-only | Beklenti: ??kt? tek bo?luk, tek virg?l, ba? harf b?y?k, ?zel isim korunur.
+- [TC-0909] Cleanup | punctuation noise | mode=translate | terminology-only | Beklenti: ??kt? tek bo?luk, tek virg?l, ba? harf b?y?k, ?zel isim korunur.
+- [TC-0910] Cleanup | newline collapse | mode=translate | terminology-only | Beklenti: ??kt? tek bo?luk, tek virg?l, ba? harf b?y?k, ?zel isim korunur.
+- [TC-0911] Determinism run 1 | portrait close-up | TR pure | mode=enhance | MyMemory success | Beklenti: ayn? hash, ayn? enhancement s?ras?, s?f?r drift.
+- [TC-0912] Determinism run 2 | portrait close-up | TR pure | mode=enhance | MyMemory success | Beklenti: ayn? hash, ayn? enhancement s?ras?, s?f?r drift.
+- [TC-0913] Determinism run 3 | portrait close-up | TR pure | mode=enhance | MyMemory success | Beklenti: ayn? hash, ayn? enhancement s?ras?, s?f?r drift.
+- [TC-0914] Determinism run 4 | portrait close-up | TR pure | mode=enhance | MyMemory success | Beklenti: ayn? hash, ayn? enhancement s?ras?, s?f?r drift.
+- [TC-0915] Determinism run 5 | portrait close-up | TR pure | mode=enhance | MyMemory success | Beklenti: ayn? hash, ayn? enhancement s?ras?, s?f?r drift.
+- [TC-0916] Determinism run 6 | portrait close-up | TR pure | mode=enhance | MyMemory success | Beklenti: ayn? hash, ayn? enhancement s?ras?, s?f?r drift.
+- [TC-0917] Determinism run 7 | portrait close-up | TR pure | mode=enhance | MyMemory success | Beklenti: ayn? hash, ayn? enhancement s?ras?, s?f?r drift.
+- [TC-0918] Determinism run 8 | portrait close-up | TR pure | mode=enhance | MyMemory success | Beklenti: ayn? hash, ayn? enhancement s?ras?, s?f?r drift.
+- [TC-0919] Determinism run 9 | portrait close-up | TR pure | mode=enhance | MyMemory success | Beklenti: ayn? hash, ayn? enhancement s?ras?, s?f?r drift.
+- [TC-0920] Determinism run 10 | portrait close-up | TR pure | mode=enhance | MyMemory success | Beklenti: ayn? hash, ayn? enhancement s?ras?, s?f?r drift.
+- [TC-0921] Determinism run 11 | portrait close-up | TR pure | mode=enhance | MyMemory success | Beklenti: ayn? hash, ayn? enhancement s?ras?, s?f?r drift.
+- [TC-0922] Determinism run 12 | portrait close-up | TR pure | mode=enhance | MyMemory success | Beklenti: ayn? hash, ayn? enhancement s?ras?, s?f?r drift.
+- [TC-0923] Determinism run 13 | portrait close-up | TR pure | mode=enhance | MyMemory success | Beklenti: ayn? hash, ayn? enhancement s?ras?, s?f?r drift.
+- [TC-0924] Determinism run 14 | portrait close-up | TR pure | mode=enhance | MyMemory success | Beklenti: ayn? hash, ayn? enhancement s?ras?, s?f?r drift.
+- [TC-0925] Determinism run 15 | portrait close-up | TR pure | mode=enhance | MyMemory success | Beklenti: ayn? hash, ayn? enhancement s?ras?, s?f?r drift.
+- [TC-0926] Determinism run 16 | portrait close-up | TR pure | mode=enhance | MyMemory success | Beklenti: ayn? hash, ayn? enhancement s?ras?, s?f?r drift.
+- [TC-0927] Determinism run 17 | portrait close-up | TR pure | mode=enhance | MyMemory success | Beklenti: ayn? hash, ayn? enhancement s?ras?, s?f?r drift.
+- [TC-0928] Determinism run 18 | portrait close-up | TR pure | mode=enhance | MyMemory success | Beklenti: ayn? hash, ayn? enhancement s?ras?, s?f?r drift.
+- [TC-0929] Determinism run 19 | portrait close-up | TR pure | mode=enhance | MyMemory success | Beklenti: ayn? hash, ayn? enhancement s?ras?, s?f?r drift.
+- [TC-0930] Determinism run 20 | portrait close-up | TR pure | mode=enhance | MyMemory success | Beklenti: ayn? hash, ayn? enhancement s?ras?, s?f?r drift.
+- [TC-0931] Metadata | UI shows brand/model when available | mode=enhance | any state | Beklenti: API->UI ?emas? senkron, sahte alan yok.
+- [TC-0932] Metadata | UI hides brand chip when null | mode=enhance | any state | Beklenti: API->UI ?emas? senkron, sahte alan yok.
+- [TC-0933] Metadata | sceneType rendered | mode=enhance | any state | Beklenti: API->UI ?emas? senkron, sahte alan yok.
+- [TC-0934] Metadata | fallback chain displayed | mode=enhance | any state | Beklenti: API->UI ?emas? senkron, sahte alan yok.
+- [TC-0935] Metadata | error toast on failure | mode=enhance | any state | Beklenti: API->UI ?emas? senkron, sahte alan yok.
+- [TC-0936] Semantics | lighting terms preserved | TR+EN mixed | mode=translate_then_enhance | MyMemory success | Beklenti: anlam ayn?, ekstra ekler eklenmi? fakat ?ak??ma yok.
+- [TC-0937] Semantics | camera angle preserved | TR+EN mixed | mode=translate_then_enhance | MyMemory success | Beklenti: anlam ayn?, ekstra ekler eklenmi? fakat ?ak??ma yok.
+- [TC-0938] Semantics | style adjectives preserved | TR+EN mixed | mode=translate_then_enhance | MyMemory success | Beklenti: anlam ayn?, ekstra ekler eklenmi? fakat ?ak??ma yok.
+- [TC-0939] Semantics | negative wording not inverted | TR+EN mixed | mode=translate_then_enhance | MyMemory success | Beklenti: anlam ayn?, ekstra ekler eklenmi? fakat ?ak??ma yok.
+- [TC-0940] Semantics | color adjectives mapped | TR+EN mixed | mode=translate_then_enhance | MyMemory success | Beklenti: anlam ayn?, ekstra ekler eklenmi? fakat ?ak??ma yok.
+- [TC-0941] Semantics | atmosphere adjectives mapped | TR+EN mixed | mode=translate_then_enhance | MyMemory success | Beklenti: anlam ayn?, ekstra ekler eklenmi? fakat ?ak??ma yok.
+- [TC-0942] Fallback | MyMemory -> Lingva -> Libre | TR pure | mode=translate | Beklenti: loglarda zincir g?r?n?r, kullan?c?ya y?ntem raporlan?r.
+- [TC-0943] Fallback | MyMemory blocked -> Lingva | TR pure | mode=translate | Beklenti: loglarda zincir g?r?n?r, kullan?c?ya y?ntem raporlan?r.
+- [TC-0944] Fallback | Lingva timeout -> Libre | TR pure | mode=translate | Beklenti: loglarda zincir g?r?n?r, kullan?c?ya y?ntem raporlan?r.
+- [TC-0945] Fallback | Libre timeout -> terminology | TR pure | mode=translate | Beklenti: loglarda zincir g?r?n?r, kullan?c?ya y?ntem raporlan?r.
+- [TC-0946] Fallback | Network offline -> terminology | TR pure | mode=translate | Beklenti: loglarda zincir g?r?n?r, kullan?c?ya y?ntem raporlan?r.
+- [TC-0947] Hash stability | leading/trailing spaces | mode=enhance | MyMemory success | Beklenti: normalization ?ncesi hash kural? tan?ml?, beklenen enhancement seti de?i?mez.
+- [TC-0948] Hash stability | tabs | mode=enhance | MyMemory success | Beklenti: normalization ?ncesi hash kural? tan?ml?, beklenen enhancement seti de?i?mez.
+- [TC-0949] Hash stability | multiple newlines | mode=enhance | MyMemory success | Beklenti: normalization ?ncesi hash kural? tan?ml?, beklenen enhancement seti de?i?mez.
+- [TC-0950] Hash stability | emoji inserted | mode=enhance | MyMemory success | Beklenti: normalization ?ncesi hash kural? tan?ml?, beklenen enhancement seti de?i?mez.
+- [TC-0951] Hash stability | url present | mode=enhance | MyMemory success | Beklenti: normalization ?ncesi hash kural? tan?ml?, beklenen enhancement seti de?i?mez.
+- [TC-0952] Glossary hit 1 | TR term coverage | mode=translate | MyMemory success | Beklenti: glossaryHits metadata alan? ilgili terimleri listeler.
+- [TC-0953] Glossary hit 2 | TR term coverage | mode=translate | MyMemory success | Beklenti: glossaryHits metadata alan? ilgili terimleri listeler.
+- [TC-0954] Glossary hit 3 | TR term coverage | mode=translate | MyMemory success | Beklenti: glossaryHits metadata alan? ilgili terimleri listeler.
+- [TC-0955] Glossary hit 4 | TR term coverage | mode=translate | MyMemory success | Beklenti: glossaryHits metadata alan? ilgili terimleri listeler.
+- [TC-0956] Glossary hit 5 | TR term coverage | mode=translate | MyMemory success | Beklenti: glossaryHits metadata alan? ilgili terimleri listeler.
+- [TC-0957] Glossary hit 6 | TR term coverage | mode=translate | MyMemory success | Beklenti: glossaryHits metadata alan? ilgili terimleri listeler.
+- [TC-0958] Glossary hit 7 | TR term coverage | mode=translate | MyMemory success | Beklenti: glossaryHits metadata alan? ilgili terimleri listeler.
+- [TC-0959] Glossary hit 8 | TR term coverage | mode=translate | MyMemory success | Beklenti: glossaryHits metadata alan? ilgili terimleri listeler.
+- [TC-0960] Glossary hit 9 | TR term coverage | mode=translate | MyMemory success | Beklenti: glossaryHits metadata alan? ilgili terimleri listeler.
+- [TC-0961] Glossary hit 10 | TR term coverage | mode=translate | MyMemory success | Beklenti: glossaryHits metadata alan? ilgili terimleri listeler.
+- [TC-0962] Glossary hit 11 | TR term coverage | mode=translate | MyMemory success | Beklenti: glossaryHits metadata alan? ilgili terimleri listeler.
+- [TC-0963] Glossary hit 12 | TR term coverage | mode=translate | MyMemory success | Beklenti: glossaryHits metadata alan? ilgili terimleri listeler.
+- [TC-0964] Glossary hit 13 | TR term coverage | mode=translate | MyMemory success | Beklenti: glossaryHits metadata alan? ilgili terimleri listeler.
+- [TC-0965] Glossary hit 14 | TR term coverage | mode=translate | MyMemory success | Beklenti: glossaryHits metadata alan? ilgili terimleri listeler.
+- [TC-0966] Glossary hit 15 | TR term coverage | mode=translate | MyMemory success | Beklenti: glossaryHits metadata alan? ilgili terimleri listeler.
+- [TC-0967] Negative prompt integrity 1 | contains 'bulan?k'/'noise' | mode=translate_then_enhance | Lingva fallback | Beklenti: negatif anlam kaybolmaz, eklenen enhancement pozitif k?sm? ?ak??maz.
+- [TC-0968] Negative prompt integrity 2 | contains 'bulan?k'/'noise' | mode=translate_then_enhance | Lingva fallback | Beklenti: negatif anlam kaybolmaz, eklenen enhancement pozitif k?sm? ?ak??maz.
+- [TC-0969] Negative prompt integrity 3 | contains 'bulan?k'/'noise' | mode=translate_then_enhance | Lingva fallback | Beklenti: negatif anlam kaybolmaz, eklenen enhancement pozitif k?sm? ?ak??maz.
+- [TC-0970] Negative prompt integrity 4 | contains 'bulan?k'/'noise' | mode=translate_then_enhance | Lingva fallback | Beklenti: negatif anlam kaybolmaz, eklenen enhancement pozitif k?sm? ?ak??maz.
+- [TC-0971] Negative prompt integrity 5 | contains 'bulan?k'/'noise' | mode=translate_then_enhance | Lingva fallback | Beklenti: negatif anlam kaybolmaz, eklenen enhancement pozitif k?sm? ?ak??maz.
+- [TC-0972] Negative prompt integrity 6 | contains 'bulan?k'/'noise' | mode=translate_then_enhance | Lingva fallback | Beklenti: negatif anlam kaybolmaz, eklenen enhancement pozitif k?sm? ?ak??maz.
+- [TC-0973] Negative prompt integrity 7 | contains 'bulan?k'/'noise' | mode=translate_then_enhance | Lingva fallback | Beklenti: negatif anlam kaybolmaz, eklenen enhancement pozitif k?sm? ?ak??maz.
+- [TC-0974] Negative prompt integrity 8 | contains 'bulan?k'/'noise' | mode=translate_then_enhance | Lingva fallback | Beklenti: negatif anlam kaybolmaz, eklenen enhancement pozitif k?sm? ?ak??maz.
+- [TC-0975] Negative prompt integrity 9 | contains 'bulan?k'/'noise' | mode=translate_then_enhance | Lingva fallback | Beklenti: negatif anlam kaybolmaz, eklenen enhancement pozitif k?sm? ?ak??maz.
+- [TC-0976] Negative prompt integrity 10 | contains 'bulan?k'/'noise' | mode=translate_then_enhance | Lingva fallback | Beklenti: negatif anlam kaybolmaz, eklenen enhancement pozitif k?sm? ?ak??maz.
+- [TC-0977] No random drift 1 | repeated enhance calls | MyMemory success | Beklenti: ayn? output string, hi?bir s?rada farkl?l?k yok.
+- [TC-0978] No random drift 2 | repeated enhance calls | MyMemory success | Beklenti: ayn? output string, hi?bir s?rada farkl?l?k yok.
+- [TC-0979] No random drift 3 | repeated enhance calls | MyMemory success | Beklenti: ayn? output string, hi?bir s?rada farkl?l?k yok.
+- [TC-0980] No random drift 4 | repeated enhance calls | MyMemory success | Beklenti: ayn? output string, hi?bir s?rada farkl?l?k yok.
+- [TC-0981] No random drift 5 | repeated enhance calls | MyMemory success | Beklenti: ayn? output string, hi?bir s?rada farkl?l?k yok.
+- [TC-0982] No random drift 6 | repeated enhance calls | MyMemory success | Beklenti: ayn? output string, hi?bir s?rada farkl?l?k yok.
+- [TC-0983] No random drift 7 | repeated enhance calls | MyMemory success | Beklenti: ayn? output string, hi?bir s?rada farkl?l?k yok.
+- [TC-0984] No random drift 8 | repeated enhance calls | MyMemory success | Beklenti: ayn? output string, hi?bir s?rada farkl?l?k yok.
+- [TC-0985] No random drift 9 | repeated enhance calls | MyMemory success | Beklenti: ayn? output string, hi?bir s?rada farkl?l?k yok.
+- [TC-0986] No random drift 10 | repeated enhance calls | MyMemory success | Beklenti: ayn? output string, hi?bir s?rada farkl?l?k yok.
+- [TC-0987] UX | loading spinner shows during fetch | manual | Beklenti: UI state davran??? do?ru.
+- [TC-0988] UX | error toast on 500 | manual | Beklenti: UI state davran??? do?ru.
+- [TC-0989] UX | tooltip updates translationMethod | manual | Beklenti: UI state davran??? do?ru.
+- [TC-0990] UX | language detected badge shows only when TR | manual | Beklenti: UI state davran??? do?ru.
+- [TC-0991] UX | button disabled when empty | manual | Beklenti: UI state davran??? do?ru.
+- [TC-0992] Length budget 100 chars | mode=translate_then_enhance | All fail -> terminology | Beklenti: limit a??ld???nda kesme + uyar?, crash yok.
+- [TC-0993] Length budget 500 chars | mode=translate_then_enhance | All fail -> terminology | Beklenti: limit a??ld???nda kesme + uyar?, crash yok.
+- [TC-0994] Length budget 1000 chars | mode=translate_then_enhance | All fail -> terminology | Beklenti: limit a??ld???nda kesme + uyar?, crash yok.
+- [TC-0995] Length budget 2000 chars | mode=translate_then_enhance | All fail -> terminology | Beklenti: limit a??ld???nda kesme + uyar?, crash yok.
+- [TC-0996] Length budget 5000 chars | mode=translate_then_enhance | All fail -> terminology | Beklenti: limit a??ld???nda kesme + uyar?, crash yok.
+- [TC-0997] Multi-sentence 1 | 3 c?mleli TR a??klama | mode=translate | MyMemory success | Beklenti: c?mle sonlar? korunur, tek sat?ra normalize edilir.
+- [TC-0998] Multi-sentence 2 | 3 c?mleli TR a??klama | mode=translate | MyMemory success | Beklenti: c?mle sonlar? korunur, tek sat?ra normalize edilir.
+- [TC-0999] Multi-sentence 3 | 3 c?mleli TR a??klama | mode=translate | MyMemory success | Beklenti: c?mle sonlar? korunur, tek sat?ra normalize edilir.
+- [TC-1000] Multi-sentence 4 | 3 c?mleli TR a??klama | mode=translate | MyMemory success | Beklenti: c?mle sonlar? korunur, tek sat?ra normalize edilir.
+- [TC-1001] Multi-sentence 5 | 3 c?mleli TR a??klama | mode=translate | MyMemory success | Beklenti: c?mle sonlar? korunur, tek sat?ra normalize edilir.
+- [TC-1002] Multi-sentence 6 | 3 c?mleli TR a??klama | mode=translate | MyMemory success | Beklenti: c?mle sonlar? korunur, tek sat?ra normalize edilir.
+- [TC-1003] Multi-sentence 7 | 3 c?mleli TR a??klama | mode=translate | MyMemory success | Beklenti: c?mle sonlar? korunur, tek sat?ra normalize edilir.
+- [TC-1004] Multi-sentence 8 | 3 c?mleli TR a??klama | mode=translate | MyMemory success | Beklenti: c?mle sonlar? korunur, tek sat?ra normalize edilir.
+- [TC-1005] Multi-sentence 9 | 3 c?mleli TR a??klama | mode=translate | MyMemory success | Beklenti: c?mle sonlar? korunur, tek sat?ra normalize edilir.
+- [TC-1006] Multi-sentence 10 | 3 c?mleli TR a??klama | mode=translate | MyMemory success | Beklenti: c?mle sonlar? korunur, tek sat?ra normalize edilir.
+- [TC-1007] Casing | Proper nouns | TR+EN mixed | mode=translate_then_enhance | Beklenti: ?zel isimler korunur, kalanlar normalize edilir.
+- [TC-1008] Casing | All caps | TR+EN mixed | mode=translate_then_enhance | Beklenti: ?zel isimler korunur, kalanlar normalize edilir.
+- [TC-1009] Casing | Title case | TR+EN mixed | mode=translate_then_enhance | Beklenti: ?zel isimler korunur, kalanlar normalize edilir.
+- [TC-1010] Casing | lowercase | TR+EN mixed | mode=translate_then_enhance | Beklenti: ?zel isimler korunur, kalanlar normalize edilir.
+- [TC-1011] Casing | Mixed case | TR+EN mixed | mode=translate_then_enhance | Beklenti: ?zel isimler korunur, kalanlar normalize edilir.
+- [Task] Add contract tests for /api/translate.
+- [Task] Add contract tests for /api/enhance-prompt.
+- [Task] Document mode behavior in README.
+- [Task] Add healthcheck endpoint for translation providers.
+- [Task] Add configuration for provider priorities.
+- [Task] Expose metrics via Next.js instrumentation.
+- [Task] Add synthetic heartbeat job to monitor latency.
+- [Task] Implement exponential backoff helper.
+- [Task] Add hash-based deterministic picker.
+- [Task] Refactor dictionary into modules.
+- [Task] Add Jest snapshot for enhancement output.
+- [Task] Add CI step lint + type-check.
+- [Task] Add storybook or visual tests for EnhancedTextarea.
+- [Task] Add rate limit guard for POST body size.
+- [Task] Add logging middleware for API routes.
+- [Task] Add environment toggle to disable external calls.
+- [Task] Add fallback copy when translationMethod=terminology-only.
+- [Task] Add glossaryHits to response payload.
+- [Task] Add e2e script to compare outputs across runs.
+- [Task] Add migration note for UI metadata changes.
+- [Task] Add safe trimming utility.
+- [Task] Add shared types between routes.
+- [Task] Add HTTP status mapping for provider errors.
+- [Task] Add 429 handling for MyMemory.
+- [Task] Add 5xx retry for Lingva/Libre.
+- [Task] Add per-provider timeout constants.
+- [Task] Add error code enums.
+- [Task] Add correlation-id header.
+- [Task] Add load test for translate endpoint.
+- [Task] Add sandbox guard for network off.
+- [Task] Add telemetry opt-out flag.
+- [Task] Add doc: known limitations.
+- [Task] Add QA checklist for release.
+- [Task] Add changelog entry.
+- [Task] Add versioning to API response.
+- [Task] Add deterministic random seed tests.
+- [Task] Add CLI script to normalize dictionaries.
+- [Task] Add coverage report target.
+- [Task] Add BDD specs for scene description.
+- [Task] Add pre-commit hook for encoding check.
+- [Task] Add utility to escape regex safely.
+- [Task] Add sample inputs/outputs gallery.
+- [Task] Add translation cache (LRU).
+- [Task] Add trust-and-safety filter (banned words).
+- [Task] Add prompt length cap for providers.
+- [Task] Add circuit breaker thresholds.
+- [Task] Add user-facing error copy for offline mode.
+- [Task] Add fallback explanation in UI tooltip.
+- [Task] Add provider selection diagnostics.
+- [Task] Add nightly job to validate glossary.
+- [Task] Add duplicate-term detector.
+- [Task] Add deterministic order tests.
+
+## Implementation Backlog (Detailed)
+- Translate/Enhance refactor: shared helpers (normalize, glossary, providers, enhance, cleanup) alt dosyalara tasinir; barrel export yapilir.
+- Shared types: `types/translate.ts` ile API ve UI ayni tipleri kullanir; metadata tipi single source.
+- Provider config: `config/translate.ts` (timeout, retry, baseUrl, headers, feature flags); env ile override edilir.
+- Glossary loader: JSON modulleri; uzunluga gore siralama; duplicate checker script; rg scan ile "??" tespiti.
+- Hash helper: `stableChoice` + FNV-1a; unit test sabit beklenen degerler.
+- Cleanup util: trimSpaces, collapseCommas, capitalizeFirst; deterministik sira.
+- Error mapping: provider bazli HTTP -> error code -> user message tablosu (UI toast icin).
+- Rate limit guard: max body size (8000), max requests/IP (dev/prod farkli).
+- Seed passthrough: UI optional seed; default 1337; metadata.seed field (opsiyonel).
+- Offline flag: sadece glossary/terminology-only; UI banner gosterir; telemetry off.
+
+## Telemetry & Dashboards
+- Metrics: `translate_success_total`, `translate_fallback_total`, `translate_duration_ms` histogram, `provider_timeout_total`, `provider_ratelimit_total`, `determinism_drift_total` (0 hedef).
+- Logs: requestId, mode, provider chain, durations, errorCode; PII yok; boyut limit uyarisi loglanir.
+- Traces: span `translate.request` altinda `provider.mymemory`, `provider.lingva`, `provider.libre`.
+- Dashboards: success/fallback oranlari, p95/99, determinism drift, glossary hit oranlari, limit asimi sayaci.
+- Alerts: fallback rate >40% (10dk), p95 >800ms (10dk), determinism drift >0, provider 5xx artisi, cacheHit orani <20% (cache bozuk sinyali).
+
+## Security & Privacy
+- Input limit ve sanitize: 8000 char; HTML/JS temizligi; URL ve email maskeleme.
+- Output sanitize: virgule/space normalize; HTML injection yok.
+- Auth/abuse guard: public endpoint icin IP rate limit; admin health endpoint korumali.
+- Logging: mask sensitive; no raw user content in alerts; correlation-id ekle.
+
+## Operational Playbook
+- Incident: feature flag ile offline glossary moduna cek; provider health check; fallbackChain loglarini incele.
+- Rollback: deterministik picker flag off; enhance kapat; terminology-only mod.
+- Runbook: 408/429 dalgalari, MyMemory kota, Lingva/Libre 5xx; zincir dogru mu kontrol et.
+- On-call: p95, fallbackRate, error toast sayisi, UI banner gorunurlugu; gerekirse cache flush.
+
+## Fallback / Circuit Breaker
+- Provider bazli consecutive failure sayaci; esik asimina gore cool-down.
+- Exponential backoff: 250ms base, 2 retry, toplam timeout zincire uyumlu.
+- Healthcheck: `/api/translate/health` (admin) glossary + provider canary.
+
+## Caching
+- In-memory LRU (256 entry, TTL 10m): input hash -> translated + metadata; cacheHit metadata alaninda.
+- Bypass flag: `noCache` desteklenir (dev/test).
+- Hash cleanup kural? sabit; cache deterministik.
+
+## Data Model / Types (Tekrar)
+- Request: `{ text: string; mode: "translate" | "enhance"; seed?: number }`
+- Metadata: `{ wasTranslated: boolean; translationMethod: string; mode: string; sceneType?: string; detectedBrand?: string; detectedModel?: string; glossaryHits?: string[]; fallbackChain: string[]; durationMs: number; cacheHit?: boolean; seed?: number }`
+- Response: `{ success: boolean; original: string; enhanced?: string; error?: string; metadata: Metadata }`
+
+## Migration Steps
+- Stage 0: Glossary/normalize refactor (flag off).
+- Stage 1: Deterministic picker + metadata schema; UI hizalama; contract tests.
+- Stage 2: Retry/backoff + circuit breaker; telemetry; load test.
+- Stage 3: Offline mode banner + cache; UX polish; canary rollout.
+
+## Lint / Check Komutlari
+- `pnpm lint`, `pnpm test`, `pnpm type-check`.
+- `pnpm test --filter translate` (unit+integration).
+- `pnpm check-encoding` (rg "??"), `pnpm check-glossary-dup`.
+
+## Release Checklist
+- [ ] Contract tests ye?il, UI badge alanlari dogru.
+- [ ] Determinism 20x tekrar ayni output.
+- [ ] FallbackChain loglan?yor, p95 < 500ms dev ortaminda.
+- [ ] Feature flags tanimli; varsayilan production yolu.
+- [ ] README + SCENE_TRANSLATION_UPGRADE guncel; runbook baglantisi eklendi.
+
+## Appendix: Sample API Flows
+- TR input (translate): glossary -> MyMemory -> Lingva -> Libre -> terminology fallback; metadata.chain dolu.
+- TR input (enhance): translate sonucu -> determinizm -> cleanup; sceneType dolu.
+- EN input: isTurkish false => terminology-only cleanup -> optional enhance; wasTranslated=false.
+- Offline: provider skip; translationMethod="terminology-only"; banner acik.
+
+## Appendix: Hash Function Spec
+- FNV-1a 32-bit; seed default 1337; hash text (trim, collapse spaces) tanimli pipeline oncesi.
+- `stableChoice(list, salt)` sira korur; tekrarlandiginda ayni indeks.
+- Unit test: sabit stringler icin beklenen hash degerleri.
+
+## Edge Cases
+- Emoji/unicode: normalize + hash; translationMethod glossary-only olabilir.
+- Multiline: newline collapse; cumle sonu noktalama korunur.
+- Empty/whitespace: 400 + mesaj.
+- Long input >8000: truncate + metadata.limitExceeded (opsiyonel) + uyar?; crash yok.
+- Mixed language: normalizeTurkish sonra tespit tekrar; borderline icin fallback zinciri loglanir.

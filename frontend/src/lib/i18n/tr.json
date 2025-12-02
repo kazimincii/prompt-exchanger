@@ -1,0 +1,283 @@
+{
+  "common": {
+    "loading": "Yükleniyor...",
+    "save": "Kaydet",
+    "cancel": "İptal",
+    "delete": "Sil",
+    "edit": "Düzenle",
+    "create": "Oluştur",
+    "search": "Ara",
+    "filter": "Filtrele",
+    "export": "Dışa Aktar",
+    "import": "İçe Aktar",
+    "download": "İndir",
+    "upload": "Yükle",
+    "copy": "Kopyala",
+    "copied": "Kopyalandı!",
+    "close": "Kapat",
+    "back": "Geri",
+    "next": "İleri",
+    "previous": "Önceki",
+    "submit": "Gönder",
+    "confirm": "Onayla",
+    "yes": "Evet",
+    "no": "Hayır",
+    "all": "Tümü",
+    "none": "Hiçbiri",
+    "more": "Daha fazla",
+    "less": "Daha az",
+    "showMore": "Daha fazla göster",
+    "showLess": "Daha az göster",
+    "viewAll": "Tümünü görüntüle",
+    "seeAll": "Tümünü gör",
+    "noResults": "Sonuç bulunamadı",
+    "tryAgain": "Tekrar dene",
+    "refresh": "Yenile",
+    "reset": "Sıfırla",
+    "clear": "Temizle",
+    "apply": "Uygula",
+    "share": "Paylaş",
+    "settings": "Ayarlar",
+    "help": "Yardım",
+    "about": "Hakkında",
+    "contact": "İletişim",
+    "privacy": "Gizlilik",
+    "terms": "Şartlar",
+    "logout": "Çıkış Yap",
+    "login": "Giriş Yap",
+    "register": "Kayıt Ol",
+    "profile": "Profil"
+  },
+  "auth": {
+    "login": {
+      "title": "Giriş Yap",
+      "subtitle": "Tekrar hoş geldiniz! Devam etmek için giriş yapın.",
+      "email": "E-posta adresi",
+      "password": "Şifre",
+      "rememberMe": "Beni hatırla",
+      "forgotPassword": "Şifremi unuttum",
+      "noAccount": "Hesabınız yok mu?",
+      "signUp": "Kayıt ol",
+      "signIn": "Giriş yap",
+      "signingIn": "Giriş yapılıyor...",
+      "success": "Giriş başarılı!",
+      "error": "Geçersiz e-posta veya şifre"
+    },
+    "register": {
+      "title": "Hesap Oluştur",
+      "subtitle": "Bize katılın ve harika promptlar oluşturmaya başlayın.",
+      "name": "Ad Soyad",
+      "username": "Kullanıcı adı",
+      "email": "E-posta adresi",
+      "password": "Şifre",
+      "confirmPassword": "Şifre tekrar",
+      "hasAccount": "Zaten hesabınız var mı?",
+      "signIn": "Giriş yap",
+      "signUp": "Hesap oluştur",
+      "signingUp": "Hesap oluşturuluyor...",
+      "success": "Hesap başarıyla oluşturuldu!",
+      "passwordMismatch": "Şifreler eşleşmiyor",
+      "termsAgreement": "Kullanım Şartları ve Gizlilik Politikasını kabul ediyorum"
+    },
+    "forgotPassword": {
+      "title": "Şifreyi Sıfırla",
+      "subtitle": "E-postanızı girin, size sıfırlama linki gönderelim.",
+      "email": "E-posta adresi",
+      "submit": "Sıfırlama linki gönder",
+      "backToLogin": "Girişe dön",
+      "success": "Şifre sıfırlama e-postası gönderildi!",
+      "error": "E-posta bulunamadı"
+    },
+    "resetPassword": {
+      "title": "Yeni Şifre Belirle",
+      "subtitle": "Lütfen yeni şifrenizi girin.",
+      "password": "Yeni şifre",
+      "confirmPassword": "Yeni şifre tekrar",
+      "submit": "Şifreyi sıfırla",
+      "success": "Şifre başarıyla sıfırlandı!",
+      "error": "Geçersiz veya süresi dolmuş sıfırlama linki"
+    }
+  },
+  "navigation": {
+    "home": "Ana Sayfa",
+    "builder": "Prompt Oluşturucu",
+    "explore": "Keşfet",
+    "templates": "Şablonlar",
+    "gallery": "Galeri",
+    "history": "Geçmiş",
+    "favorites": "Favoriler",
+    "collections": "Koleksiyonlar",
+    "analytics": "Analitik",
+    "settings": "Ayarlar",
+    "admin": "Yönetici",
+    "guide": "Rehber"
+  },
+  "promptBuilder": {
+    "title": "Prompt Oluşturucu",
+    "subtitle": "Gelişmiş oluşturucumuzla çarpıcı AI görsel promptları oluşturun",
+    "panels": {
+      "scene": "Sahne",
+      "environment": "Çevre",
+      "lighting": "Aydınlatma",
+      "camera": "Kamera",
+      "subjects": "Öğeler",
+      "style": "Stil",
+      "negative": "Negatif Prompt",
+      "advanced": "Gelişmiş"
+    },
+    "scene": {
+      "title": "Sahne Başlığı",
+      "titlePlaceholder": "Sahneniz için bir başlık girin",
+      "category": "Kategori",
+      "description": "Açıklama",
+      "descriptionPlaceholder": "Sahnenizi detaylı olarak açıklayın..."
+    },
+    "environment": {
+      "weather": "Hava Durumu",
+      "timeOfDay": "Günün Saati",
+      "atmosphere": "Atmosfer",
+      "hdri": "HDRI Önayarı"
+    },
+    "lighting": {
+      "type": "Aydınlatma Tipi",
+      "sources": "Işık Kaynakları",
+      "temperature": "Renk Sıcaklığı",
+      "intensity": "Yoğunluk"
+    },
+    "camera": {
+      "angle": "Kamera Açısı",
+      "lens": "Lens (mm)",
+      "aspectRatio": "En Boy Oranı",
+      "composition": "Kompozisyon"
+    },
+    "preview": {
+      "title": "Prompt Önizleme",
+      "copyPrompt": "Promptu Kopyala",
+      "generateImage": "Görsel Oluştur",
+      "saveTemplate": "Şablon Olarak Kaydet",
+      "exportConfig": "Ayarları Dışa Aktar"
+    },
+    "provider": {
+      "select": "Sağlayıcı Seç",
+      "midjourney": "Midjourney",
+      "flux": "FLUX",
+      "gemini": "Gemini",
+      "kling": "Kling AI",
+      "generic": "Genel"
+    }
+  },
+  "templates": {
+    "title": "Şablonlar",
+    "subtitle": "Hazır prompt şablonlarını keşfedin ve kullanın",
+    "myTemplates": "Şablonlarım",
+    "publicTemplates": "Herkese Açık Şablonlar",
+    "presets": "Önayarlar",
+    "create": "Şablon Oluştur",
+    "use": "Şablonu Kullan",
+    "duplicate": "Çoğalt",
+    "publish": "Yayınla",
+    "unpublish": "Yayından Kaldır",
+    "categories": {
+      "all": "Tüm Kategoriler",
+      "portrait": "Portre",
+      "landscape": "Manzara",
+      "scifi": "Bilim Kurgu",
+      "fantasy": "Fantazi",
+      "product": "Ürün",
+      "architecture": "Mimari",
+      "nature": "Doğa",
+      "abstract": "Soyut"
+    }
+  },
+  "gallery": {
+    "title": "Galeri",
+    "subtitle": "Oluşturduğunuz görseller",
+    "filters": {
+      "all": "Tümü",
+      "public": "Herkese Açık",
+      "private": "Özel",
+      "favorites": "Favoriler"
+    },
+    "actions": {
+      "download": "İndir",
+      "delete": "Sil",
+      "favorite": "Favorilere Ekle",
+      "unfavorite": "Favorilerden Çıkar",
+      "makePublic": "Herkese Açık Yap",
+      "makePrivate": "Özel Yap",
+      "upscale": "Büyüt",
+      "variations": "Varyasyonlar",
+      "removeBackground": "Arka Planı Kaldır"
+    },
+    "empty": {
+      "title": "Henüz görsel yok",
+      "description": "Prompt Oluşturucu ile ilk görselinizi oluşturun"
+    }
+  },
+  "history": {
+    "title": "Geçmiş",
+    "subtitle": "Prompt geçmişiniz",
+    "filters": {
+      "all": "Tümü",
+      "completed": "Tamamlanan",
+      "pending": "Bekleyen",
+      "failed": "Başarısız"
+    },
+    "actions": {
+      "retry": "Tekrar Dene",
+      "duplicate": "Çoğalt",
+      "delete": "Sil",
+      "export": "Dışa Aktar"
+    },
+    "empty": {
+      "title": "Henüz geçmiş yok",
+      "description": "Prompt üretimleriniz burada görünecek"
+    }
+  },
+  "marketplace": {
+    "title": "Şablon Pazarı",
+    "subtitle": "Topluluktan şablonları keşfedin",
+    "trending": "Trend",
+    "featured": "Öne Çıkan",
+    "new": "Yeni",
+    "popular": "Popüler",
+    "free": "Ücretsiz",
+    "premium": "Premium",
+    "uses": "kullanım",
+    "likes": "beğeni"
+  },
+  "analytics": {
+    "title": "Analitik",
+    "subtitle": "Kullanım ve istatistiklerinizi takip edin",
+    "overview": "Genel Bakış",
+    "generations": "Üretimler",
+    "credits": "Krediler",
+    "providers": "Sağlayıcılar",
+    "stats": {
+      "totalGenerations": "Toplam Üretim",
+      "creditsUsed": "Kullanılan Kredi",
+      "successRate": "Başarı Oranı",
+      "avgTime": "Ortalama Süre"
+    }
+  },
+  "errors": {
+    "generic": "Bir şeyler yanlış gitti",
+    "network": "Ağ hatası. Lütfen bağlantınızı kontrol edin.",
+    "timeout": "İstek zaman aşımına uğradı. Lütfen tekrar deneyin.",
+    "unauthorized": "Bu işlemi gerçekleştirme yetkiniz yok.",
+    "notFound": "İstenen kaynak bulunamadı.",
+    "validation": "Lütfen girişinizi kontrol edip tekrar deneyin.",
+    "insufficientCredits": "Yetersiz kredi. Lütfen daha fazla satın alın.",
+    "rateLimited": "Çok fazla istek. Lütfen biraz bekleyin.",
+    "serverError": "Sunucu hatası. Lütfen daha sonra tekrar deneyin."
+  },
+  "success": {
+    "saved": "Başarıyla kaydedildi!",
+    "deleted": "Başarıyla silindi!",
+    "copied": "Panoya kopyalandı!",
+    "exported": "Başarıyla dışa aktarıldı!",
+    "imported": "Başarıyla içe aktarıldı!",
+    "generated": "Görsel başarıyla oluşturuldu!",
+    "uploaded": "Başarıyla yüklendi!"
+  }
+}

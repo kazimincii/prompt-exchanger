@@ -1,0 +1,183 @@
+# Prometheus Alert Rules for Prompt Exchanger MVP
+# Critical alarms for API latency, queue depth, and credit consumption
+
+groups:
+  - name: api_alerts
+    interval: 30s
+    rules:
+      - alert: HighAPILatency
+        expr: histogram_quantile(0.99, sum(rate(api_latency_seconds_bucket[5m])) by (le)) > 5
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "High API latency detected"
+          description: "99th percentile latency is {{ $value | humanizeDuration }} (threshold: 5s)"
+
+      - alert: APILatencyWarning
+        expr: histogram_quantile(0.95, sum(rate(api_latency_seconds_bucket[5m])) by (le)) > 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Elevated API latency"
+          description: "95th percentile latency is {{ $value | humanizeDuration }} (threshold: 1s)"
+
+      - alert: HighErrorRate
+        expr: sum(rate(http_requests_total{status_code=~"5.."}[5m])) / sum(rate(http_requests_total[5m])) > 0.05
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "High error rate detected"
+          description: "Error rate is {{ $value | humanizePercentage }} (threshold: 5%)"
+
+      - alert: SlowRequestsIncreasing
+        expr: rate(api_slow_requests_total[5m]) > 10
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Slow requests increasing"
+          description: "{{ $value }} slow requests per second"
+
+  - name: queue_alerts
+    interval: 30s
+    rules:
+      - alert: CriticalQueueDepth
+        expr: sum(queue_depth_current{status=~"waiting|active"}) > 500
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Critical queue depth"
+          description: "Queue depth is {{ $value }} (threshold: 500)"
+
+      - alert: HighQueueDepth
+        expr: sum(queue_depth_current{status=~"waiting|active"}) > 100
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High queue depth"
+          description: "Queue depth is {{ $value }} (threshold: 100)"
+
+      - alert: QueueJobsStuck
+        expr: sum(queue_depth_current{status="waiting"}) > 0 and sum(rate(queue_jobs_total{status="completed"}[5m])) == 0
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Queue jobs are stuck"
+          description: "No jobs completed in the last 10 minutes"
+
+      - alert: HighQueueFailureRate
+        expr: sum(rate(queue_failures_total[5m])) / sum(rate(queue_jobs_total[5m])) > 0.1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High queue failure rate"
+          description: "Failure rate is {{ $value | humanizePercentage }}"
+
+  - name: credit_alerts
+    interval: 60s
+    rules:
+      - alert: LowCreditBalance
+        expr: credit_balance_total < 1000
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Low total credit balance"
+          description: "Total credits: {{ $value }}"
+
+      - alert: HighCreditConsumption
+        expr: sum(rate(credits_consumed_total[1h])) > 1000
+        for: 5m
+        labels:
+          severity: info
+        annotations:
+          summary: "High credit consumption rate"
+          description: "{{ $value }} credits/hour consumed"
+
+      - alert: ManyLowBalanceUsers
+        expr: credit_low_balance_users_count > 100
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Many users with low credit balance"
+          description: "{{ $value }} users have less than 100 credits"
+
+  - name: system_alerts
+    interval: 30s
+    rules:
+      - alert: HighMemoryUsage
+        expr: (nodejs_memory_usage_bytes{type="heap_used"} / nodejs_memory_usage_bytes{type="heap_total"}) * 100 > 90
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "High memory usage"
+          description: "Heap usage is {{ $value }}%"
+
+      - alert: MemoryWarning
+        expr: (nodejs_memory_usage_bytes{type="heap_used"} / nodejs_memory_usage_bytes{type="heap_total"}) * 100 > 75
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Elevated memory usage"
+          description: "Heap usage is {{ $value }}%"
+
+      - alert: HighCPUUsage
+        expr: system_cpu_usage_percent > 90
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "High CPU usage"
+          description: "CPU usage is {{ $value }}%"
+
+  - name: auth_alerts
+    interval: 60s
+    rules:
+      - alert: HighAuthFailureRate
+        expr: sum(rate(auth_failures_total[5m])) > 10
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High authentication failure rate"
+          description: "{{ $value }} auth failures per second"
+
+      - alert: APIKeyRateLimitExceeded
+        expr: sum(rate(http_requests_total{status_code="429"}[5m])) > 5
+        for: 5m
+        labels:
+          severity: info
+        annotations:
+          summary: "API key rate limits being hit"
+          description: "{{ $value }} rate limit errors per second"
+
+  - name: payment_alerts
+    interval: 60s
+    rules:
+      - alert: PaymentFailures
+        expr: sum(rate(payment_transactions_total{status="failed"}[5m])) > 0.1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Payment failures detected"
+          description: "{{ $value }} failed payments per second"
+
+      - alert: StripeWebhookErrors
+        expr: sum(rate(stripe_webhook_events_total{status="error"}[5m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Stripe webhook errors"
+          description: "{{ $value }} webhook errors per second"

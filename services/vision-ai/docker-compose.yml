@@ -1,0 +1,136 @@
+version: '3.8'
+
+services:
+  vision-ai:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: vision-ai-service
+    restart: unless-stopped
+
+    # GPU configuration
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+    environment:
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - REDIS_DB=0
+      - DEVICE=cuda
+      - MODEL_CACHE_DIR=/app/models/cache
+      - LOG_LEVEL=INFO
+      - WORKERS=2
+      - MAX_BATCH_SIZE=4
+      - CACHE_TTL=86400
+      - CORS_ORIGINS=http://localhost:3000,http://localhost:3001
+
+    ports:
+      - "8000:8000"
+
+    volumes:
+      - model-cache:/app/models/cache
+      - app-logs:/app/logs
+      - ./app:/app/app:ro
+
+    depends_on:
+      - redis
+
+    networks:
+      - vision-network
+
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+  redis:
+    image: redis:7-alpine
+    container_name: vision-redis
+    restart: unless-stopped
+
+    command: redis-server --maxmemory 2gb --maxmemory-policy allkeys-lru
+
+    ports:
+      - "6379:6379"
+
+    volumes:
+      - redis-data:/data
+
+    networks:
+      - vision-network
+
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Optional: Prometheus for monitoring
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: vision-prometheus
+    restart: unless-stopped
+
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+
+    ports:
+      - "9090:9090"
+
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+
+    networks:
+      - vision-network
+
+    depends_on:
+      - vision-ai
+
+  # Optional: Grafana for visualization
+  grafana:
+    image: grafana/grafana:latest
+    container_name: vision-grafana
+    restart: unless-stopped
+
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+      - GF_USERS_ALLOW_SIGN_UP=false
+
+    ports:
+      - "3000:3000"
+
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./monitoring/grafana/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./monitoring/grafana/datasources:/etc/grafana/provisioning/datasources:ro
+
+    networks:
+      - vision-network
+
+    depends_on:
+      - prometheus
+
+volumes:
+  model-cache:
+    driver: local
+  app-logs:
+    driver: local
+  redis-data:
+    driver: local
+  prometheus-data:
+    driver: local
+  grafana-data:
+    driver: local
+
+networks:
+  vision-network:
+    driver: bridge
